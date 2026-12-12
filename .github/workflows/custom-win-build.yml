@@ -1,0 +1,65 @@
+name: Custom Windows Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-exe:
+    name: Build zalux-r.exe (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: windows-x64-custom
+      - name: Ensure Strawberry Perl, NASM & CMake
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm -y
+            }
+          }
+          if (Test-Path "C:\Program Files\NASM") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+            choco install strawberryperl -y
+          }
+          "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Configure MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+      - name: Build release binary & run targeted unit tests
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: |
+          cargo build --release --bin zalux-r
+          cargo test --release --bin zalux-r ui::menu::tests
+          cargo test --release -p zalo-app media::tests::next_available_download_path_increments_on_collision
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zalux-r-windows-x64-exe
+          path: target/release/zalux-r.exe
+          retention-days: 14

@@ -459,6 +459,55 @@ pub async fn save_file_dialog_native(
     dlg.save_file().await.map(|h| h.path().to_path_buf())
 }
 
+/// Mở hộp thoại Lưu hình ảnh (Save Image As) có bộ lọc định dạng ảnh chuẩn khớp đuôi gợi ý,
+/// luôn hỏi người dùng chọn thư mục và tên tệp lưu cho từng ảnh được chọn.
+pub async fn save_image_dialog_native(
+    title: &str,
+    initial_dir: &Path,
+    suggested_name: &str,
+) -> Option<std::path::PathBuf> {
+    let _ = std::fs::create_dir_all(initial_dir);
+    let ext = Path::new(suggested_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut dlg = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .set_file_name(suggested_name);
+    if initial_dir.is_dir() {
+        dlg = dlg.set_directory(initial_dir);
+    }
+    match ext.as_str() {
+        "png" => {
+            dlg = dlg
+                .add_filter("PNG (*.png)", &["png"])
+                .add_filter("JPEG (*.jpg, *.jpeg)", &["jpg", "jpeg"])
+                .add_filter("WebP (*.webp)", &["webp"]);
+        }
+        "gif" => {
+            dlg = dlg
+                .add_filter("GIF (*.gif)", &["gif"])
+                .add_filter("PNG (*.png)", &["png"])
+                .add_filter("JPEG (*.jpg, *.jpeg)", &["jpg", "jpeg"]);
+        }
+        "webp" => {
+            dlg = dlg
+                .add_filter("WebP (*.webp)", &["webp"])
+                .add_filter("JPEG (*.jpg, *.jpeg)", &["jpg", "jpeg"])
+                .add_filter("PNG (*.png)", &["png"]);
+        }
+        _ => {
+            dlg = dlg
+                .add_filter("JPEG (*.jpg, *.jpeg)", &["jpg", "jpeg"])
+                .add_filter("PNG (*.png)", &["png"])
+                .add_filter("WebP (*.webp)", &["webp"]);
+        }
+    }
+    dlg = dlg.add_filter("All files (*.*)", &["*"]);
+    dlg.save_file().await.map(|h| h.path().to_path_buf())
+}
+
 pub fn open_external(url: &str) {
     let u = url.trim();
     let low = u.to_ascii_lowercase();

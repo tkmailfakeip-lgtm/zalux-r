@@ -763,24 +763,32 @@ impl Render for LightboxView {
             },
         ));
 
-        // Tải về máy
+        // Tải về máy (với ảnh luôn hỏi nơi lưu qua hộp thoại Save Image As)
         let st_dl = self.store.clone();
         let url_dl = url.clone();
         tools = tools.child(lb_tool_btn(
             "lb-download",
-            t(lang, "Tải về máy", "Download"),
+            if is_video {
+                t(lang, "Tải về máy", "Download")
+            } else {
+                t(lang, "Tải ảnh về…", "Download image…")
+            },
             IconKind::Download,
             None,
             move |_, cx| {
                 let name = m::file_name_hint(kind_hint, "", &url_dl);
-                chat_actions::open_or_download_file(
-                    st_dl.clone(),
-                    url_dl.clone(),
-                    name,
-                    String::new(),
-                    false,
-                    cx,
-                );
+                if is_video {
+                    chat_actions::open_or_download_file(
+                        st_dl.clone(),
+                        url_dl.clone(),
+                        name,
+                        String::new(),
+                        false,
+                        cx,
+                    );
+                } else {
+                    chat_actions::download_image_save_as(st_dl.clone(), url_dl.clone(), name, cx);
+                }
             },
         ));
 
@@ -1834,7 +1842,17 @@ impl Render for LightboxView {
                 );
             }
 
-            let filmstrip_entries: Vec<(usize, bool, String, u32)> = {
+            let filmstrip_entries: Vec<(
+                usize,
+                bool,
+                String,
+                String,
+                u32,
+                String,
+                String,
+                String,
+                i64,
+            )> = {
                 let s = self.store.read(cx);
                 if let Some(lb) = s.lightbox.as_ref() {
                     let end = win_end.min(lb.items.len());
@@ -1854,7 +1872,17 @@ impl Render for LightboxView {
                             } else {
                                 String::new()
                             };
-                            (i, it.video, thumb_src, thumb_rot)
+                            (
+                                i,
+                                it.video,
+                                it.url.clone(),
+                                thumb_src,
+                                thumb_rot,
+                                it.thread_id.clone(),
+                                it.msg_id.clone(),
+                                it.cli_id.clone(),
+                                it.ts,
+                            )
                         })
                         .collect()
                 } else {
@@ -1862,7 +1890,18 @@ impl Render for LightboxView {
                 }
             };
 
-            for (i, is_vid_item, thumb_src, thumb_rot) in filmstrip_entries {
+            for (
+                i,
+                is_vid_item,
+                full_src,
+                thumb_src,
+                thumb_rot,
+                it_tid,
+                it_mid,
+                it_cid,
+                it_ts,
+            ) in filmstrip_entries
+            {
                 let active = i == index;
                 let thumb_img = if !thumb_src.is_empty() {
                     request_lb_image(&self.store, &thumb_src, 160, thumb_rot, cx)
@@ -1870,6 +1909,9 @@ impl Render for LightboxView {
                     None
                 };
                 let view_t = cx.entity().clone();
+                let st_thumb_rctx = self.store.clone();
+                let rctx_u = full_src;
+                let rctx_th = thumb_src.clone();
                 let mut cell = div()
                     .id(SharedString::from(format!("lb-thumb-{i}")))
                     .relative()
@@ -1888,6 +1930,44 @@ impl Render for LightboxView {
                     .cursor_pointer()
                     .hover(|s| s.opacity(1.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let x = f32::from(ev.position.x) as f64;
+                        let y = f32::from(ev.position.y) as f64;
+                        let u = rctx_u.clone();
+                        let th = rctx_th.clone();
+                        let tid = it_tid.clone();
+                        let mid = it_mid.clone();
+                        let cid = it_cid.clone();
+                        st_thumb_rctx.update(cx, |s, cx| {
+                            let eff_tid = if tid.is_empty() {
+                                s.active.clone().unwrap_or_default()
+                            } else {
+                                tid
+                            };
+                            s.side_ctx = Some(SideCtxMenu {
+                                target: SideCtxTarget::MediaItem {
+                                    kind: if is_vid_item {
+                                        SideMediaKind::Video
+                                    } else {
+                                        SideMediaKind::Photo
+                                    },
+                                    url: u,
+                                    thumb: th,
+                                    title: String::new(),
+                                    local_path: String::new(),
+                                    thread_id: eff_tid,
+                                    msg_id: mid,
+                                    cli_id: cid,
+                                    ts: it_ts,
+                                    from_lightbox: true,
+                                },
+                                x,
+                                y,
+                            });
+                            cx.notify();
+                        });
+                    })
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         view_t.update(cx, |this, cx| this.jump_to_index(i, cx));

@@ -20,8 +20,8 @@ use serde_json::Value;
 
 use crate::api;
 use crate::app::{
-    AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, call_actions, chat_actions,
-    media_actions, social_actions, spawn_bg,
+    AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, SideCtxMenu, SideCtxTarget,
+    SideMediaKind, call_actions, chat_actions, media_actions, social_actions, spawn_bg,
 };
 use crate::i18n::{Lang, t, tr};
 use crate::system;
@@ -2566,10 +2566,10 @@ fn render_bubble_body(
 
     // 5. Cụm ảnh Album (nhiều ảnh liên tiếp hoặc cùng group_layout_id)
     if run.len() > 1 {
-        let photos: Vec<api::Message> = {
+        let photos: Vec<(usize, api::Message)> = {
             let s = store.read(cx);
             run.iter()
-                .filter_map(|&k| s.messages.get(k).cloned())
+                .filter_map(|&k| s.messages.get(k).cloned().map(|m| (k, m)))
                 .collect()
         };
         if photos.len() > 1 {
@@ -2858,12 +2858,24 @@ fn render_sticker_cluster(
     let mut wrap = div().flex().flex_wrap().items_end().gap(px(6.0));
     for (k, sid, cat) in items {
         let st = store.clone();
+        let st_rctx = store.clone();
         let inst_key = format!("chat-{k}-{sid}");
         wrap = wrap.child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("stk-{k}-{sid}"))))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let x = f32::from(ev.position.x) as f64;
+                    let y = f32::from(ev.position.y) as f64;
+                    st_rctx.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.msg_menu = Some((k, x, y));
+                        s.menu_more = false;
+                        cx.notify();
+                    });
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     if cat > 0 {
@@ -3206,7 +3218,7 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
 #[allow(clippy::too_many_arguments)]
 fn render_photo_album(
     store: &Entity<AppStore>,
-    photos: &[api::Message],
+    photos: &[(usize, api::Message)],
     member_index: &api::GroupMemberIndex,
     msg_idx: usize,
     bubble_max_w: f32,
@@ -3220,7 +3232,7 @@ fn render_photo_album(
     let count = photos.len();
     let first_is_wide = photos
         .first()
-        .and_then(|pm| m::media_dims(&pm.raw))
+        .and_then(|(_, pm)| m::media_dims(&pm.raw))
         .is_some_and(|(dw, dh)| dw > 0 && dh > 0 && (dw as f32) > (dh as f32) * 1.12);
 
     let row_plan = album_row_plan(count, first_is_wide);
@@ -3248,7 +3260,8 @@ fn render_photo_album(
             .items_center()
             .gap(px(GAP));
 
-        for (ci, pm) in photos[cursor..end].iter().enumerate() {
+        for (ci, (tile_msg_idx, pm)) in photos[cursor..end].iter().enumerate() {
+            let tile_msg_idx = *tile_msg_idx;
             let pi = cursor + ci;
             let tile_w = if ci + 1 == actual_cols {
                 (total_w - total_gap - used_w).max(base_w)
@@ -3328,6 +3341,7 @@ fn render_photo_album(
                     .into_any_element()
             };
 
+            let st_tile_rctx = store.clone();
             let mut tile = div()
                 .id(ElementId::Name(SharedString::from(format!("alb-{seed:x}"))))
                 .relative()
@@ -3339,6 +3353,17 @@ fn render_photo_album(
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let x = f32::from(ev.position.x) as f64;
+                    let y = f32::from(ev.position.y) as f64;
+                    st_tile_rctx.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.msg_menu = Some((tile_msg_idx, x, y));
+                        s.menu_more = false;
+                        cx.notify();
+                    });
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     chat_actions::open_media_lightbox(st.clone(), item.clone(), cx);
@@ -4757,7 +4782,10 @@ fn render_bank_card(
 
     if !qr_url.is_empty() {
         let st_lb = store.clone();
+        let st_qr_rctx = store.clone();
         let q = qr_url.clone();
+        let q_rctx = qr_url.clone();
+        let qr_title = format!("QR-{}-{}.png", bank.short_name, bank.account_no);
         body = body.child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("bnk-qr-{seed:x}"))))
@@ -4774,6 +4802,34 @@ fn render_bank_card(
                         .build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    let x = f32::from(ev.position.x) as f64;
+                    let y = f32::from(ev.position.y) as f64;
+                    let u = q_rctx.clone();
+                    let ttl = qr_title.clone();
+                    st_qr_rctx.update(cx, |s, cx| {
+                        let tid = s.active.clone().unwrap_or_default();
+                        s.close_popovers();
+                        s.side_ctx = Some(SideCtxMenu {
+                            target: SideCtxTarget::MediaItem {
+                                kind: SideMediaKind::Photo,
+                                url: u.clone(),
+                                thumb: u,
+                                title: ttl,
+                                local_path: String::new(),
+                                thread_id: tid,
+                                msg_id: String::new(),
+                                cli_id: String::new(),
+                                ts: 0,
+                                from_lightbox: false,
+                            },
+                            x,
+                            y,
+                        });
+                        cx.notify();
+                    });
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     chat_actions::open_media_lightbox(

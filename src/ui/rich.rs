@@ -18,7 +18,9 @@ use zalo_app::rich::{
 };
 
 use crate::api;
-use crate::app::{AppStore, media_actions, social_actions, spawn_bg};
+use crate::app::{
+    AppStore, SideCtxMenu, SideCtxTarget, SideMediaKind, media_actions, social_actions, spawn_bg,
+};
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     render_async_img, render_avatar, render_picker_sticker_img, request_image_for_store,
@@ -540,25 +542,55 @@ pub fn render_rich_card(
             .unwrap_or(168.0);
         let banner_img =
             render_async_img(store, &banner_src, 640, 0, 330.0, banner_h, 10.0, pal, cx);
+        let st_rctx = store.clone();
+        let b_rctx = banner_src.clone();
+        let mut banner_wrap = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "rich-banner-{msg_seed:x}"
+            ))))
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                if !b_rctx.starts_with("https://") && !b_rctx.starts_with("data:image/") {
+                    return;
+                }
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                let u = b_rctx.clone();
+                st_rctx.update(cx, |s, cx| {
+                    let tid = s.active.clone().unwrap_or_default();
+                    s.close_popovers();
+                    s.side_ctx = Some(SideCtxMenu {
+                        target: SideCtxTarget::MediaItem {
+                            kind: SideMediaKind::Photo,
+                            url: u.clone(),
+                            thumb: u,
+                            title: String::new(),
+                            local_path: String::new(),
+                            thread_id: tid,
+                            msg_id: String::new(),
+                            cli_id: String::new(),
+                            ts: 0,
+                            from_lightbox: false,
+                        },
+                        x,
+                        y,
+                    });
+                    cx.notify();
+                });
+            })
+            .child(banner_img);
         if let Some(u) = primary_url.clone() {
             let st_click = store.clone();
             let title_hint = view.title.clone();
-            card = card.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "rich-banner-{msg_seed:x}"
-                    ))))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        open_rich_link(&st_click, &u, &title_hint, cx);
-                    })
-                    .child(banner_img),
-            );
-        } else {
-            card = card.child(banner_img);
+            banner_wrap = banner_wrap
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    open_rich_link(&st_click, &u, &title_hint, cx);
+                });
         }
+        card = card.child(banner_wrap);
     }
 
     // Tiêu đề chính
@@ -910,7 +942,44 @@ fn render_rich_block(
                     ((306.0 * nh) / nw).clamp(110.0, 440.0).round()
                 })
                 .unwrap_or(156.0);
-            render_async_img(store, url, 640, 0, 306.0, img_h, 10.0, pal, cx)
+            let st_rctx = store.clone();
+            let u_rctx = url.trim().to_string();
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "rich-img-{seed:x}"
+                ))))
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    if !u_rctx.starts_with("https://") && !u_rctx.starts_with("data:image/") {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let x = f32::from(ev.position.x) as f64;
+                    let y = f32::from(ev.position.y) as f64;
+                    let u = u_rctx.clone();
+                    st_rctx.update(cx, |s, cx| {
+                        let tid = s.active.clone().unwrap_or_default();
+                        s.close_popovers();
+                        s.side_ctx = Some(SideCtxMenu {
+                            target: SideCtxTarget::MediaItem {
+                                kind: SideMediaKind::Photo,
+                                url: u.clone(),
+                                thumb: u,
+                                title: String::new(),
+                                local_path: String::new(),
+                                thread_id: tid,
+                                msg_id: String::new(),
+                                cli_id: String::new(),
+                                ts: 0,
+                                from_lightbox: false,
+                            },
+                            x,
+                            y,
+                        });
+                        cx.notify();
+                    });
+                })
+                .child(render_async_img(store, url, 640, 0, 306.0, img_h, 10.0, pal, cx))
+                .into_any_element()
         }
         RichBlock::Button { label, url, action } => {
             if !url.trim().is_empty() {

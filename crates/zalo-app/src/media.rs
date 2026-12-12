@@ -627,6 +627,11 @@ impl AppCore {
                 let _ = tokio::fs::remove_file(&tmp).await;
                 return Err(e.to_string());
             }
+            let dest_owned = dest_path.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                ensure_exported_image_format(&dest_owned);
+            })
+            .await;
             return Ok(dest_path.to_path_buf());
         }
         let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
@@ -659,14 +664,25 @@ impl AppCore {
                 copied_size = std::fs::metadata(dest_path).ok().map(|m| m.len());
             }
         }
-        let size_bytes = match copied_size {
+        let mut size_bytes = match copied_size {
             Some(sz) => sz,
             None => self.stream_download_to_path(url, dest_path).await?,
         };
 
+        // Nếu người dùng lưu ra tệp `.jpg`/`.jpeg` hoặc `.png` nhưng CDN Zalo trả về
+        // dữ liệu JPEG XL (`.jxl`), WebP hoặc định dạng khác, tự chuyển mã chuẩn khớp đuôi đã chọn.
+        let files_root = self.account_files_dir();
+        if !dest_path.starts_with(&files_root) {
+            let dest_owned = dest_path.to_path_buf();
+            if let Ok(Some(new_sz)) =
+                tokio::task::spawn_blocking(move || ensure_exported_image_format(&dest_owned)).await
+            {
+                size_bytes = new_sz;
+            }
+        }
+
         // Chỉ ghi vào `local_files` nếu đích nằm ngay trong kho nội bộ `accounts/<uid>/files/`;
         // đường dẫn xuất ra ngoài ("Save As") không bao giờ được ghi đè đường dẫn kho quản lý nội bộ.
-        let files_root = self.account_files_dir();
         if dest_path.starts_with(&files_root) {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2087,6 +2103,80 @@ fn decode_any_image(path: &std::path::Path) -> Result<image::DynamicImage, Strin
     }
 
     Err("không giải mã được ảnh".into())
+}
+
+/// Đảm bảo tệp ảnh xuất ra qua hộp thoại "Save As" có định dạng byte thực sự khớp với đuôi tệp
+/// mà người dùng đã chọn (`.jpg`/`.jpeg` hoặc `.png`), tránh tình trạng tệp mang đuôi `.jpg`
+/// nhưng bên trong là dữ liệu JPEG XL (`.jxl`) hoặc WebP từ CDN Zalo khiến ứng dụng ngoài không mở được.
+fn ensure_exported_image_format(dest_path: &Path) -> Option<u64> {
+    use std::io::Read as _;
+
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+        return None;
+    }
+
+    let mut hdr = [0u8; 16];
+    let n = std::fs::File::open(dest_path)
+        .ok()
+        .and_then(|mut f| f.read(&mut hdr).ok())?;
+    if n < 4 {
+        return None;
+    }
+
+    let want_jpeg = matches!(ext.as_str(), "jpg" | "jpeg");
+    if want_jpeg && hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF {
+        return None;
+    }
+    if !want_jpeg && n >= 8 && &hdr[..8] == b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+
+    let img = decode_any_image(dest_path).ok()?;
+    let tmp = dest_path.with_extension(format!("conv.{}", nonce()));
+    let encoded_ok = if want_jpeg {
+        let rgb = if img.color().has_alpha() {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut out = image::RgbImage::new(w, h);
+            for (x, y, px) in rgba.enumerate_pixels() {
+                let a = px[3] as u32;
+                let inv = 255u32.saturating_sub(a);
+                let r = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+                let g = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+                let b = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+                out.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+            out
+        } else {
+            img.to_rgb8()
+        };
+        std::fs::File::create(&tmp).ok().is_some_and(|mut f| {
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 95);
+            enc.encode_image(&rgb).is_ok()
+        })
+    } else {
+        encode_fast_png_bytes(&img)
+            .ok()
+            .is_some_and(|png| std::fs::write(&tmp, png).is_ok())
+    };
+
+    if !encoded_ok {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    if std::fs::rename(&tmp, dest_path).is_err() {
+        if std::fs::copy(&tmp, dest_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::metadata(dest_path).ok().map(|m| m.len())
 }
 
 /// Chuẩn hoá tệp ảnh vừa tải về từ CDN Zalo (vd `.jxl`, `.heic`, `.avif`, không đuôi,

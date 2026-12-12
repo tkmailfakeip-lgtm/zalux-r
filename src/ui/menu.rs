@@ -150,6 +150,7 @@ pub struct MenuCtx {
     pub starred: bool,
     pub hidden: bool,
     pub has_reactions: bool,
+    pub album_len: usize,
     pub media: Option<MediaMenu>,
     pub poll: Option<api::PollInfo>,
 }
@@ -176,9 +177,13 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     if ctx.poll.is_some() {
         out.push("copypoll");
     }
-    if ctx.media.is_some() {
+    if let Some(ref mm) = ctx.media {
+        let is_img = matches!(mm.label, "ảnh" | "sticker");
+        if is_img && mm.savable {
+            out.push("download_image");
+        }
         out.extend(["open", "copylink"]);
-        if ctx.media.as_ref().is_some_and(|m| m.savable) {
+        if mm.savable && (!is_img || ctx.album_len > 1) {
             out.push("save");
         }
     }
@@ -526,6 +531,9 @@ fn run_msg_action(
                 chat_actions::copy_text(store.clone(), mm.url, cx);
             }
         }
+        "download_image" => {
+            chat_actions::download_single_msg_media_save_as(store.clone(), idx, cx);
+        }
         "save" => {
             chat_actions::download_msg_media(store.clone(), idx, cx);
         }
@@ -594,6 +602,7 @@ pub fn render_message_menu(
             starred: m.starred,
             hidden: m.hidden,
             has_reactions: !m.reactions.is_empty(),
+            album_len,
             media: media_menu_of(&m),
             poll: poll_of_msg(&m),
         };
@@ -768,6 +777,21 @@ pub fn render_message_menu(
                     pal,
                     Some(Box::new(close_more_hover)),
                     move |_, cx| run_msg_action(&st, idx, "copylink", mx as f64, my as f64, cx),
+                ));
+            }
+            "download_image" => {
+                panel = panel.child(ctx_row(
+                    "mctx-download-image",
+                    IconKind::Download,
+                    t(lang, "Tải ảnh về…", "Download image…"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    Some(Box::new(close_more_hover)),
+                    move |_, cx| {
+                        run_msg_action(&st, idx, "download_image", mx as f64, my as f64, cx)
+                    },
                 ));
             }
             "save" => {
@@ -1591,9 +1615,11 @@ pub fn render_side_context_menu(
                 cnt += 1; // Lưu vào Cloud
             }
             if *kind != SideMediaKind::Link && !url.is_empty() {
-                cnt += 1; // Lưu về máy
+                cnt += 1; // Tải ảnh về… / Lưu về máy…
             }
-            if !url.is_empty() || !local_path.is_empty() {
+            let can_open_ext = (!url.is_empty() && !url.trim_start().starts_with("data:"))
+                || !local_path.is_empty();
+            if can_open_ext {
                 cnt += 1; // Mở ngoài
             }
             (cnt.max(1), 0)
@@ -1954,15 +1980,20 @@ pub fn render_side_context_menu(
                 ));
             }
 
-            // 4. Lưu về máy… (với Ảnh / Video / Tệp)
+            // 4. Tải ảnh về… (với Ảnh) hoặc Lưu về máy… (với Video / Tệp) — luôn hỏi nơi lưu
             if kind != SideMediaKind::Link && !url.is_empty() {
                 let st_dl = store.clone();
                 let url_dl = url.clone();
                 let name_dl = name_hint.clone();
+                let is_photo = kind == SideMediaKind::Photo;
                 panel = panel.child(ctx_row(
                     "sctx-media-download",
                     IconKind::Download,
-                    t(lang, "Lưu về máy…", "Save as…"),
+                    if is_photo {
+                        t(lang, "Tải ảnh về…", "Download image…")
+                    } else {
+                        t(lang, "Lưu về máy…", "Save as…")
+                    },
                     false,
                     false,
                     false,
@@ -1970,18 +2001,29 @@ pub fn render_side_context_menu(
                     None,
                     move |_, cx| {
                         close_side_menu(&st_dl, cx);
-                        chat_actions::download_file_save_as(
-                            st_dl.clone(),
-                            url_dl.clone(),
-                            name_dl.clone(),
-                            cx,
-                        );
+                        if is_photo {
+                            chat_actions::download_image_save_as(
+                                st_dl.clone(),
+                                url_dl.clone(),
+                                name_dl.clone(),
+                                cx,
+                            );
+                        } else {
+                            chat_actions::download_file_save_as(
+                                st_dl.clone(),
+                                url_dl.clone(),
+                                name_dl.clone(),
+                                cx,
+                            );
+                        }
                     },
                 ));
             }
 
             // 5. Mở bằng ứng dụng ngoài
-            if !url.is_empty() || !local_path.is_empty() {
+            let can_open_ext = (!url.is_empty() && !url.trim_start().starts_with("data:"))
+                || !local_path.is_empty();
+            if can_open_ext {
                 let st_open = store.clone();
                 let url_open = url;
                 let lp_open = local_path;
@@ -3337,5 +3379,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(menu_items(&sys_ctx), vec!["copy", "detail", "delete"]);
+
+        // Ảnh đơn: có "download_image" ("Tải ảnh về…"), không trùng "save"
+        let single_img_ctx = MenuCtx {
+            has_ids: true,
+            album_len: 1,
+            media: Some(MediaMenu {
+                url: "https://f55-zpg-r.zdn.vn/abc.jxl".to_string(),
+                label: "ảnh",
+                name: "abc.jxl".to_string(),
+                savable: true,
+            }),
+            ..Default::default()
+        };
+        let single_items = menu_items(&single_img_ctx);
+        assert!(single_items.contains(&"download_image"));
+        assert!(!single_items.contains(&"save"));
+
+        // Ảnh nằm trong cụm album nhiều ảnh: có cả "download_image" (chỉ tải ảnh được chọn + hỏi nơi lưu)
+        // lẫn "save" ("Lưu tất cả (N)").
+        let album_img_ctx = MenuCtx {
+            has_ids: true,
+            album_len: 4,
+            media: Some(MediaMenu {
+                url: "https://f55-zpg-r.zdn.vn/abc2.jxl".to_string(),
+                label: "ảnh",
+                name: "abc2.jxl".to_string(),
+                savable: true,
+            }),
+            ..Default::default()
+        };
+        let album_items = menu_items(&album_img_ctx);
+        assert!(album_items.contains(&"download_image"));
+        assert!(album_items.contains(&"save"));
     }
 }

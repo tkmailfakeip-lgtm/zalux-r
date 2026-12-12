@@ -5843,6 +5843,155 @@ pub fn view_outside(store: Entity<AppStore>, url: String, name: String, cx: &mut
     open_or_download_file(store, url, name, String::new(), true, cx);
 }
 
+/// Chuẩn hoá tên gợi ý khi tải riêng một hình ảnh:
+/// - Giữ nguyên đuôi ảnh tiêu chuẩn (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`).
+/// - Với ảnh `.jxl` / `.avif` / `.heic` / `.p` hoặc không có đuôi từ CDN Zalo, mặc định sang `.jpg`
+///   (hoặc `.png` với sticker/QR `data:image/png`) để mở được ngay trên mọi phần mềm xem ảnh.
+pub fn normalize_image_download_name(name: &str, url: &str) -> String {
+    let trimmed = name.trim();
+    let base = if trimmed.is_empty() {
+        file_name_hint("image", "", url)
+    } else {
+        trimmed.to_string()
+    };
+    let is_png_hint = base.starts_with("sticker-")
+        || url.trim_start().starts_with("data:image/png")
+        || url.contains("/api/emoticon/");
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.trim().is_empty() => {
+            let low = ext.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" => base,
+                "jxl" | "avif" | "heic" | "heif" | "p" => {
+                    if is_png_hint {
+                        format!("{stem}.png")
+                    } else {
+                        format!("{stem}.jpg")
+                    }
+                }
+                _ if ext.len() <= 8 && ext.chars().all(|c| c.is_ascii_alphanumeric()) => base,
+                _ => format!("{base}.{}", if is_png_hint { "png" } else { "jpg" }),
+            }
+        }
+        _ => {
+            let stem = if base.trim().is_empty() {
+                "anh-zalo"
+            } else {
+                base.trim()
+            };
+            format!("{stem}.{}", if is_png_hint { "png" } else { "jpg" })
+        }
+    }
+}
+
+/// Tải duy nhất 1 hình ảnh được chọn và LUÔN mở hộp thoại hỏi nơi lưu (Save Image As) mỗi lần tải.
+pub fn download_image_save_as(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen, lang) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen, s.lang())
+    };
+    if !logged_in {
+        return;
+    }
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Hình ảnh không có liên kết để tải về",
+                "Image has no link to download",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    }
+    let name_clean = normalize_image_download_name(&name, &url);
+    let dlg_title = i18n::t(lang, "Chọn nơi lưu hình ảnh", "Save image as").to_string();
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let default_dir = crate::system::window_state::effective_download_dir();
+        let suggested = api::next_download_file_name(&default_dir, &name_clean);
+        let picked = spawn_bg(async move {
+            crate::app::save_image_dialog_native(&dlg_title, &default_dir, &suggested).await
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(dest_path) = picked else {
+            return;
+        };
+
+        let active_tid = store.update(cx, |s, _| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return None;
+            }
+            Some(s.active.clone().unwrap_or_default())
+        });
+        let Some(active_tid) = active_tid else {
+            return;
+        };
+
+        let url_bg = url.clone();
+        let dest_bg = dest_path.clone();
+        let tid_bg = active_tid;
+        let res = spawn_bg(async move {
+            api::export_media_to_path(&tid_bg, &url_bg, &dest_bg).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let reload_info = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            match res {
+                Ok(saved_path) => {
+                    s.saved_files.insert(url, saved_path.clone());
+                    let fname = Path::new(&saved_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(name_clean);
+                    let prefix = i18n::t(s.lang(), "Đã lưu ảnh", "Saved image");
+                    s.show_toast(format!("{prefix}: {fname}"), false, cx);
+                    s.show_info
+                }
+                Err(e) => {
+                    s.show_toast(e, true, cx);
+                    false
+                }
+            }
+        });
+        if reload_info {
+            cx.update(|cx| load_info_now(store, cx));
+        }
+    })
+    .detach();
+}
+
+/// Tải CHỈ ĐÚNG 1 hình ảnh/media tại chỉ số tin nhắn `idx` (kể cả khi `idx` nằm trong cụm album nhiều ảnh)
+/// và luôn mở hộp thoại hỏi nơi lưu mỗi lần tải.
+pub fn download_single_msg_media_save_as(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    let target = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        s.messages
+            .get(idx)
+            .and_then(crate::ui::menu::media_menu_of)
+            .filter(|mm| mm.savable && !mm.url.trim().is_empty())
+            .map(|mm| (mm.url, mm.name, mm.label))
+    };
+    let Some((url, name, label)) = target else {
+        return;
+    };
+    if matches!(label, "ảnh" | "sticker") {
+        download_image_save_as(store, url, name, cx);
+    } else {
+        download_file_save_as(store, url, name, cx);
+    }
+}
+
 /// Tải tệp/media của tin nhắn `idx`; nếu `idx` thuộc một cụm album nhiều ảnh hoặc nhiều video thì
 /// tải toàn bộ các mục trong cụm một lượt về thư mục tải xuống mặc định.
 pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
