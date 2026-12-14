@@ -13,6 +13,7 @@ mod api;
 mod app;
 mod emoji_shortcode;
 mod i18n;
+mod mcp;
 mod reaction;
 mod selftest;
 #[allow(dead_code)]
@@ -605,6 +606,9 @@ fn main() {
         app::events::start_periodic_refresh(store.clone(), cx);
         app::updater_actions::start_background_update_check(store.clone(), cx);
         app::events::boot_session(store.clone(), cx);
+        if !selftest::is_headless_self_test() {
+            mcp::start_if_configured();
+        }
 
         // Mặc định đóng cửa sổ (nút X) thu gọn xuống khay hệ thống khi `minimize_to_tray` bật và
         // môi trường có tray; thoát hẳn khi người dùng tắt tuỳ chọn đó, bấm Ctrl+Q hoặc chọn "Thoát".

@@ -50,6 +50,46 @@ pub fn current_session_gen() -> u64 {
     core().current_session_gen()
 }
 
+/// Trả về UID tài khoản đang đăng nhập (`None` khi chưa có phiên hợp lệ).
+pub fn current_uid() -> Option<String> {
+    core().current_uid()
+}
+
+/// `true` nếu phiên Zalo hiện tại đã đăng nhập.
+pub fn is_logged_in() -> bool {
+    core().current_uid().is_some()
+}
+
+/// Tập hợp ID các hội thoại đang ẩn hoặc khoá bằng mã PIN cục bộ (chạy trên blocking pool).
+pub async fn hidden_thread_ids_async() -> std::collections::HashSet<String> {
+    tokio::task::spawn_blocking(|| {
+        let mut out = std::collections::HashSet::new();
+        let me_uid = core().current_uid().unwrap_or_default();
+        if let Ok(g) = aux_thread_cache().lock() {
+            if g.0 == me_uid {
+                for id in &g.2 {
+                    if !id.trim().is_empty() {
+                        out.insert(id.clone());
+                    }
+                }
+            }
+        }
+        for id in core().thread_pin_ids() {
+            if !id.trim().is_empty() {
+                out.insert(id);
+            }
+        }
+        for conv in core().db.conversations() {
+            if conv.hidden && !conv.id.trim().is_empty() {
+                out.insert(conv.id);
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
     shared().events.lock().ok()?.take()
 }

@@ -2537,7 +2537,7 @@ fn render_hover_toolbar(
         .when(album_count > 1, |el| {
             el.child(tool_btn(
                 format!("tb-dl-{idx}"),
-                t(lang, "Tải toàn bộ cụm", "Download all"),
+                t(lang, "Tải tất cả ảnh…", "Download all…"),
                 IconKind::Download,
                 Box::new(move |_, _, cx| {
                     chat_actions::download_msg_media(st_dl.clone(), idx, cx);

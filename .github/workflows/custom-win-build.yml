@@ -18,6 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -56,8 +57,11 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           cargo build --release --bin zalux-r
+          cargo test --release --bin zalux-r mcp::tests
           cargo test --release --bin zalux-r ui::menu::tests
+          cargo test --release --bin zalux-r app::chat_actions::tests
           cargo test --release -p zalo-app media::tests::next_available_download_path_increments_on_collision
+          cargo clippy --release --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
       - uses: actions/upload-artifact@v4
         with:
           name: zalux-r-windows-x64-exe

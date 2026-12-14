@@ -2740,6 +2740,21 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
                 .unwrap_or_default();
             sys_group_invite_members(store.clone(), ids, cx);
         }
+        "mcp-refresh-thread" => {
+            let tid = payload
+                .get("thread_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let store_c = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                if !tid.is_empty() {
+                    reload_chat_async(store_c.clone(), tid, cx).await;
+                }
+                load_threads_async(store_c, cx).await;
+            })
+            .detach();
+        }
         _ => {}
     }
 }

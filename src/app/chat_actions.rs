@@ -6583,10 +6583,16 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
     let dlg_title = i18n::t(lang, "Lưu tệp về máy", "Save file as").to_string();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let default_dir = crate::system::window_state::effective_download_dir();
-        let suggested = api::next_download_file_name(&default_dir, &name_clean);
+        let name_for_dlg = name_clean.clone();
         let picked = spawn_bg(async move {
-            crate::app::save_file_dialog_native(&dlg_title, &default_dir, &suggested).await
+            let default_dir = resolve_save_initial_dir();
+            let suggested = api::next_download_file_name(&default_dir, &name_for_dlg);
+            let chosen =
+                crate::app::save_file_dialog_native(&dlg_title, &default_dir, &suggested).await;
+            if let Some(parent) = chosen.as_deref().and_then(Path::parent) {
+                remember_last_save_dir(parent);
+            }
+            chosen
         })
         .await
         .ok()
@@ -6931,6 +6937,81 @@ pub fn view_outside(store: Entity<AppStore>, url: String, name: String, cx: &mut
     open_or_download_file(store, url, name, String::new(), true, cx);
 }
 
+static LAST_SAVE_DIR: OnceLock<Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>> =
+    OnceLock::new();
+
+fn resolve_save_initial_dir() -> std::path::PathBuf {
+    let configured = crate::system::window_state::effective_download_dir();
+    if let Ok(guard) = LAST_SAVE_DIR.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some((ref cfg, ref last)) = *guard {
+            if cfg == &configured && last.is_dir() {
+                return last.clone();
+            }
+        }
+    }
+    configured
+}
+
+fn remember_last_save_dir(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let configured = crate::system::window_state::effective_download_dir();
+    if let Ok(mut guard) = LAST_SAVE_DIR.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some((configured, dir.to_path_buf()));
+    }
+}
+
+fn strip_numeric_dup_suffix(stem: &str) -> &str {
+    let Some(rest) = stem.strip_suffix(')') else {
+        return stem;
+    };
+    let Some((prefix, num)) = rest.rsplit_once(" (") else {
+        return stem;
+    };
+    if !prefix.is_empty() && !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+        prefix
+    } else {
+        stem
+    }
+}
+
+/// Chọn đường dẫn tệp đích duy nhất trong `dest_dir` cho tác vụ lưu hàng loạt (album),
+/// tránh ghi đè tệp đã có sẵn trên đĩa và tránh trùng tên giữa các mục trong cùng lô
+/// (kể cả không phân biệt chữ hoa/thường trên Windows/macOS).
+pub fn plan_batch_dest_path(
+    dest_dir: &Path,
+    desired_name: &str,
+    used_lower: &mut HashSet<String>,
+) -> std::path::PathBuf {
+    let base = api::next_download_file_name(dest_dir, desired_name);
+    let first_key = base.to_ascii_lowercase();
+    if !used_lower.contains(&first_key) && !dest_dir.join(&base).exists() {
+        used_lower.insert(first_key);
+        return dest_dir.join(base);
+    }
+    let (raw_stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 8 => {
+            (s.to_string(), Some(e.to_string()))
+        }
+        _ => (base.clone(), None),
+    };
+    let stem = strip_numeric_dup_suffix(&raw_stem);
+    for idx in 1u32..100_000 {
+        let cand = match &ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let key = cand.to_ascii_lowercase();
+        if !used_lower.contains(&key) && !dest_dir.join(&cand).exists() {
+            used_lower.insert(key);
+            return dest_dir.join(cand);
+        }
+    }
+    used_lower.insert(first_key);
+    dest_dir.join(base)
+}
+
 /// Chuẩn hoá tên gợi ý khi tải riêng một hình ảnh:
 /// - Giữ nguyên đuôi ảnh tiêu chuẩn (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`).
 /// - Với ảnh `.jxl` / `.avif` / `.heic` / `.p` hoặc không có đuôi từ CDN Zalo, mặc định sang `.jpg`
@@ -6997,10 +7078,16 @@ pub fn download_image_save_as(store: Entity<AppStore>, url: String, name: String
     let dlg_title = i18n::t(lang, "Chọn nơi lưu hình ảnh", "Save image as").to_string();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let default_dir = crate::system::window_state::effective_download_dir();
-        let suggested = api::next_download_file_name(&default_dir, &name_clean);
+        let name_for_dlg = name_clean.clone();
         let picked = spawn_bg(async move {
-            crate::app::save_image_dialog_native(&dlg_title, &default_dir, &suggested).await
+            let default_dir = resolve_save_initial_dir();
+            let suggested = api::next_download_file_name(&default_dir, &name_for_dlg);
+            let chosen =
+                crate::app::save_image_dialog_native(&dlg_title, &default_dir, &suggested).await;
+            if let Some(parent) = chosen.as_deref().and_then(Path::parent) {
+                remember_last_save_dir(parent);
+            }
+            chosen
         })
         .await
         .ok()
@@ -7080,10 +7167,12 @@ pub fn download_single_msg_media_save_as(store: Entity<AppStore>, idx: usize, cx
     }
 }
 
-/// Tải tệp/media của tin nhắn `idx`; nếu `idx` thuộc một cụm album nhiều ảnh hoặc nhiều video thì
-/// tải toàn bộ các mục trong cụm một lượt về thư mục tải xuống mặc định.
+/// Tải tệp/media của tin nhắn `idx` và LUÔN hỏi nơi lưu mỗi lần tải:
+/// - Nếu chỉ có 1 ảnh/tệp: mở hộp thoại Save As (chọn thư mục + tên tệp).
+/// - Nếu thuộc cụm album nhiều ảnh/media: mở hộp thoại chọn thư mục lưu (Select Folder) 1 lần
+///   cho cả cụm, rồi xuất toàn bộ tệp (chuẩn hoá `.jpg`/`.png` và tự đánh số chống trùng) vào thư mục đã chọn.
 pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, items) = {
+    let (sess_gen, lang, tid, items) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -7091,8 +7180,8 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         let is_group = s.active_thread().is_some_and(|t| t.group);
         let tid = s.active.clone().unwrap_or_default();
         let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
-        let mut items: Vec<(String, String)> = Vec::new();
-        for (seq, i) in run.into_iter().enumerate() {
+        let mut items: Vec<(String, String, bool)> = Vec::new();
+        for i in run {
             let Some(m) = s.messages.get(i) else { continue };
             let Some(mm) = crate::ui::menu::media_menu_of(m) else {
                 continue;
@@ -7100,58 +7189,108 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             if !mm.savable || mm.url.trim().is_empty() {
                 continue;
             }
-            let name = if seq == 0 {
-                mm.name
-            } else if let Some((stem, ext)) = mm.name.rsplit_once('.') {
-                format!("{stem}_{}.{ext}", seq + 1)
+            let is_img = matches!(mm.label, "ảnh" | "sticker");
+            let clean_name = if is_img {
+                normalize_image_download_name(&mm.name, &mm.url)
+            } else if mm.name.trim().is_empty() {
+                file_name_hint("file", "", &mm.url)
             } else {
-                format!("{}_{}", mm.name, seq + 1)
+                mm.name.trim().to_string()
             };
-            items.push((mm.url, name));
+            items.push((mm.url, clean_name, is_img));
         }
-        (s.session_gen, tid, items)
+        (s.session_gen, s.lang(), tid, items)
     };
     if items.is_empty() {
         return;
     }
     if items.len() == 1 {
-        let (url, name) = items.into_iter().next().unwrap();
-        open_or_download_file(store, url, name, String::new(), false, cx);
+        let (url, name, is_img) = items.into_iter().next().unwrap();
+        if is_img {
+            download_image_save_as(store, url, name, cx);
+        } else {
+            download_file_save_as(store, url, name, cx);
+        }
         return;
     }
 
     let total = items.len();
-    store.update(cx, |s, cx| {
-        let msg = if s.lang().is_en() {
-            format!("Downloading {total} items…")
+    let all_images = items.iter().all(|(_, _, is_img)| *is_img);
+    let dlg_title = if all_images {
+        if lang.is_en() {
+            format!("Choose folder to save all {total} images")
         } else {
-            format!("Đang tải toàn bộ {total} mục…")
-        };
-        s.show_toast(msg, false, cx);
-    });
+            format!("Chọn thư mục lưu tất cả {total} ảnh")
+        }
+    } else if lang.is_en() {
+        format!("Choose folder to save all {total} items")
+    } else {
+        format!("Chọn thư mục lưu tất cả {total} mục")
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let saved_pairs = spawn_bg(async move {
-            let mut saved: Vec<(String, String)> = Vec::new();
-            for (url, name) in items {
-                let path_res = if let Some(local) = api::lookup_saved_file(&name, &url).await {
-                    if !local.is_empty() && Path::new(&local).exists() {
-                        Ok(local)
-                    } else {
-                        api::save_media_for_thread(&tid_bg, "", "", &url, &name).await
-                    }
+        let picked_dir = spawn_bg(async move {
+            let initial_dir = resolve_save_initial_dir();
+            let _ = std::fs::create_dir_all(&initial_dir);
+            let chosen = crate::app::pick_folder_native(&dlg_title, Some(&initial_dir)).await;
+            if let Some(ref dir_s) = chosen {
+                remember_last_save_dir(Path::new(dir_s));
+            }
+            chosen
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(dest_dir_str) = picked_dir else {
+            return;
+        };
+        let dest_dir = std::path::PathBuf::from(dest_dir_str);
+
+        let still_valid = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            let msg = if all_images {
+                if s.lang().is_en() {
+                    format!("Saving {total} images…")
                 } else {
-                    api::save_media_for_thread(&tid_bg, "", "", &url, &name).await
-                };
-                if let Ok(path) = path_res {
-                    saved.push((url, path));
+                    format!("Đang lưu {total} ảnh…")
+                }
+            } else if s.lang().is_en() {
+                format!("Saving {total} items…")
+            } else {
+                format!("Đang lưu {total} mục…")
+            };
+            s.show_toast(msg, false, cx);
+            true
+        });
+        if !still_valid {
+            return;
+        }
+
+        let tid_bg = tid.clone();
+        let dest_dir_bg = dest_dir.clone();
+        let saved_pairs = spawn_bg(async move {
+            let mut used_lower: HashSet<String> = HashSet::new();
+            let mut saved: Vec<(String, String)> = Vec::new();
+            for (url, name, _is_img) in items {
+                let dest_path = plan_batch_dest_path(&dest_dir_bg, &name, &mut used_lower);
+                if let Ok(saved_path) =
+                    api::export_media_to_path(&tid_bg, &url, &dest_path).await
+                {
+                    saved.push((url, saved_path));
                 }
             }
             saved
         })
         .await
         .unwrap_or_default();
+
+        let folder_label = dest_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dest_dir.to_string_lossy().into_owned());
 
         let reload_info = store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
@@ -7162,16 +7301,31 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 s.saved_files.insert(u, p);
             }
             let msg = if ok == 0 {
-                i18n::t(
-                    s.lang(),
-                    "Không tải được tệp nào trong cụm media",
-                    "Failed to download album items",
-                )
-                .to_string()
+                if all_images {
+                    i18n::t(
+                        s.lang(),
+                        "Không lưu được ảnh nào trong cụm",
+                        "Failed to save album images",
+                    )
+                    .to_string()
+                } else {
+                    i18n::t(
+                        s.lang(),
+                        "Không tải được tệp nào trong cụm media",
+                        "Failed to download album items",
+                    )
+                    .to_string()
+                }
+            } else if all_images {
+                if s.lang().is_en() {
+                    format!("Saved {ok}/{total} images to \"{folder_label}\"")
+                } else {
+                    format!("Đã lưu {ok}/{total} ảnh vào \"{folder_label}\"")
+                }
             } else if s.lang().is_en() {
-                format!("Downloaded {ok}/{total} items")
+                format!("Saved {ok}/{total} items to \"{folder_label}\"")
             } else {
-                format!("Đã tải toàn bộ {ok}/{total} mục")
+                format!("Đã lưu {ok}/{total} mục vào \"{folder_label}\"")
             };
             s.show_toast(msg, ok < total, cx);
             ok > 0 && s.show_info
@@ -7499,5 +7653,58 @@ mod mention_tests {
         let t2 = store.threads.iter().find(|t| t.id == uid).expect("patched");
         assert_eq!(t2.name, "Tấn Đạt Premium Ai");
         assert_eq!(t2.avatar, "https://example.com/dat.jpg");
+    }
+
+    #[test]
+    fn normalize_image_download_name_handles_cdn_extensions() {
+        use super::normalize_image_download_name;
+
+        assert_eq!(
+            normalize_image_download_name("photo.jxl", "https://f55-zpg-r.zdn.vn/photo.jxl"),
+            "photo.jpg"
+        );
+        assert_eq!(
+            normalize_image_download_name("pic.p", "https://f55-zpg-r.zdn.vn/pic.p"),
+            "pic.jpg"
+        );
+        assert_eq!(
+            normalize_image_download_name("sticker-123", "https://zalo-api.zadn.vn/api/emoticon/sticker"),
+            "sticker-123.png"
+        );
+        assert_eq!(
+            normalize_image_download_name("scan.png", "data:image/png;base64,AAAA"),
+            "scan.png"
+        );
+        assert_eq!(
+            normalize_image_download_name("anh-zalo", "https://f55-zpg-r.zdn.vn/raw"),
+            "anh-zalo.jpg"
+        );
+    }
+
+    #[test]
+    fn plan_batch_dest_path_dedupes_existing_and_case_insensitive_batch() {
+        use super::plan_batch_dest_path;
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "zalux-batch-dest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo-zalo.jpg"), b"existing").unwrap();
+
+        let mut used = HashSet::new();
+        let p1 = plan_batch_dest_path(&dir, "photo-zalo.jpg", &mut used);
+        let p2 = plan_batch_dest_path(&dir, "photo-zalo.jpg", &mut used);
+        let q1 = plan_batch_dest_path(&dir, "album.jpg", &mut used);
+        let q2 = plan_batch_dest_path(&dir, "ALBUM.JPG", &mut used);
+
+        assert_eq!(p1.file_name().unwrap(), "photo-zalo (1).jpg");
+        assert_eq!(p2.file_name().unwrap(), "photo-zalo (2).jpg");
+        assert_eq!(q1.file_name().unwrap(), "album.jpg");
+        assert_eq!(q2.file_name().unwrap(), "ALBUM (1).JPG");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

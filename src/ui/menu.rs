@@ -188,10 +188,10 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         if is_img && mm.savable {
             out.push("download_image");
         }
-        out.extend(["open", "copylink"]);
         if mm.savable && (!is_img || ctx.album_len > 1) {
             out.push("save");
         }
+        out.extend(["open", "copylink"]);
     }
     if !ctx.oa && ctx.has_ids {
         out.push("pin");
@@ -807,10 +807,15 @@ pub fn render_message_menu(
                 ));
             }
             "download_image" => {
+                let dl_lbl = if album_len > 1 {
+                    t(lang, "Tải ảnh này về…", "Download this image…")
+                } else {
+                    t(lang, "Tải ảnh về…", "Download image…")
+                };
                 panel = panel.child(ctx_row(
                     "mctx-download-image",
                     IconKind::Download,
-                    t(lang, "Tải ảnh về…", "Download image…"),
+                    dl_lbl,
                     false,
                     false,
                     false,
@@ -822,14 +827,22 @@ pub fn render_message_menu(
                 ));
             }
             "save" => {
-                let save_lbl = if album_len > 1 {
+                let is_img_album =
+                    album_len > 1 && ctx.media.as_ref().is_some_and(|m| m.label == "ảnh");
+                let save_lbl = if is_img_album {
                     if lang.is_en() {
-                        format!("Save all ({album_len})")
+                        format!("Download all images ({album_len})…")
                     } else {
-                        format!("Lưu tất cả ({album_len})")
+                        format!("Tải tất cả ảnh ({album_len})…")
+                    }
+                } else if album_len > 1 {
+                    if lang.is_en() {
+                        format!("Save all ({album_len})…")
+                    } else {
+                        format!("Lưu tất cả ({album_len})…")
                     }
                 } else {
-                    t(lang, "Lưu về máy", "Save to device").to_string()
+                    t(lang, "Lưu về máy…", "Save to device…").to_string()
                 };
                 panel = panel.child(ctx_row(
                     "mctx-save",
