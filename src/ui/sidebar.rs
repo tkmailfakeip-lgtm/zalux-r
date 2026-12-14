@@ -15,17 +15,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity, Focusable, FontWeight, Hsla,
-    ImageSource, MouseButton, ObjectFit, ScrollStrategy, SharedString, Subscription,
-    ScrollHandle, UniformListScrollHandle, WeakEntity, Window, div, img, point, px, relative,
-    uniform_list,
+    Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
+    Focusable, FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, img,
+    point, px, relative, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
@@ -62,6 +63,7 @@ pub fn preview_parts(last: &str) -> Option<(&'static str, &'static str)> {
         "[Danh thiếp]" => Some(("users", "Danh thiếp")),
         "[Cuộc gọi]" => Some(("phone", "Cuộc gọi")),
         "[Liên kết]" => Some(("link", "Liên kết")),
+        "[Tin nhắn mã hoá đầu cuối]" => Some(("lock", "Tin nhắn được mã hoá đầu cuối")),
         "[Tin nhắn]" => Some(("message", "Tin nhắn")),
         _ => None,
     }
@@ -78,6 +80,7 @@ fn preview_icon_kind(key: &str) -> IconKind {
         "users" => IconKind::Users,
         "phone" => IconKind::Phone,
         "link" => IconKind::Link,
+        "lock" => IconKind::Lock,
         _ => IconKind::Chat,
     }
 }
@@ -97,6 +100,7 @@ fn localize_preview(last: &str, lang: Lang) -> Option<&'static str> {
         "[Danh thiếp]" => Some("[Contact card]"),
         "[Cuộc gọi]" => Some("[Call]"),
         "[Liên kết]" => Some("[Link]"),
+        "[Tin nhắn mã hoá đầu cuối]" => Some("End-to-end encrypted message"),
         "[Tin nhắn]" => Some("[Message]"),
         _ => None,
     }
@@ -108,9 +112,16 @@ pub fn is_other_thread(t: &api::Thread) -> bool {
     t.archived
 }
 
-/// Chuẩn hoá chữ thường + bỏ dấu tiếng Việt cơ bản cho tìm kiếm tên hội thoại trên sidebar/modal.
-fn fold_vi_search(s: &str) -> String {
+/// Chuẩn hoá chữ thường + bỏ dấu tiếng Việt (hỗ trợ cả NFC lẫn NFD combining marks)
+/// cho tìm kiếm tên hội thoại/bạn bè trên sidebar và mọi hộp thoại modal.
+pub fn fold_vi_search(s: &str) -> String {
     s.chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            )
+        })
         .flat_map(|c| c.to_lowercase())
         .map(|c| match c {
             'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
@@ -121,7 +132,7 @@ fn fold_vi_search(s: &str) -> String {
             | 'ợ' | 'ở' | 'ỡ' => 'o',
             'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
             'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
-            'đ' => 'd',
+            'đ' | 'ð' => 'd',
             other => other,
         })
         .collect()
@@ -161,6 +172,46 @@ pub fn thread_matches_search_query(th: &api::Thread, q_lower: &str, include_last
     false
 }
 
+/// Xếp hạng kết quả tìm kiếm hội thoại:
+/// - Ưu tiên người nhắn tin cá nhân (1-1) khớp TÊN lên đầu, sau đó nhóm/Cloud khớp tên, OA khớp tên,
+///   cuối cùng mới tới khớp nội dung tin cuối.
+/// - Trong cùng nhóm, ưu tiên người ĐÃ CÓ TIN NHẮN (`last_ts > 0`) trước người "Chưa có tin nhắn",
+///   khớp trọn từ (`quân` trước `quang`), và sắp xếp theo **nhắn tin gần đây nhất trước** (`last_ts` giảm dần).
+fn search_thread_rank(th: &api::Thread, q_lower: &str) -> (u8, u8, u8, std::cmp::Reverse<i64>) {
+    let q_fold = fold_vi_search(q_lower);
+    let name_fold = fold_vi_search(&th.name);
+    let name_matches = !q_fold.is_empty() && name_fold.contains(&q_fold);
+    let is_personal = !th.group && !th.oa && !th.cloud;
+
+    let whole_word = name_matches
+        && (name_fold == q_fold
+            || name_fold
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == q_fold));
+
+    let tier = if name_matches {
+        if is_personal {
+            0
+        } else if !th.oa {
+            1
+        } else {
+            2
+        }
+    } else if is_personal {
+        3
+    } else {
+        4
+    };
+
+    // Hội thoại đã từng nhắn tin (`last_ts > 0`) luôn đứng trước hội thoại "Chưa có tin nhắn".
+    let no_activity = u8::from(th.last_ts <= 0);
+    // Khớp trọn từ (`quân`) ưu tiên trước khớp một phần (`quang`), nhưng trong cùng mức
+    // thì sắp theo thời gian nhắn gần đây nhất (`Reverse(last_ts)`).
+    let match_bucket = if whole_word { 0 } else { 1 };
+
+    (tier, no_activity, match_bucket, std::cmp::Reverse(th.last_ts))
+}
+
 /// Hội thoại có hoạt động thực sự để hiển thị trên danh sách Tin nhắn sidebar
 /// (không đổ hàng trăm bạn bè / nhóm chưa từng nhắn tin hay dòng ma `last == ""`).
 pub fn is_active_conversation(t: &api::Thread, active_id: Option<&str>) -> bool {
@@ -171,9 +222,19 @@ pub fn is_active_conversation(t: &api::Thread, active_id: Option<&str>) -> bool 
         || active_id.is_some_and(|aid| aid == t.id)
 }
 
-/// Hội thoại 1-1 từ người chưa có trong danh bạ (gom vào mục "Tin nhắn từ người lạ").
+/// Hội thoại 1-1 từ người chưa có trong danh bạ và mình CHƯA từng nhắn tin/trả lời
+/// (gom vào mục "Tin nhắn từ người lạ"). Khi mình đã gửi tin nhắn (`has_my_msg` / `last_mine`),
+/// hội thoại tự động rời khỏi "Người lạ" để hiển thị ở danh sách chính.
 pub fn is_stranger_thread(t: &api::Thread) -> bool {
-    !t.is_friend && !t.group && !t.oa && !t.cloud && !t.pinned && !t.archived && !t.hidden
+    !t.is_friend
+        && !t.has_my_msg
+        && !t.last_mine
+        && !t.group
+        && !t.oa
+        && !t.cloud
+        && !t.pinned
+        && !t.archived
+        && !t.hidden
 }
 
 /// Mục hiển thị trên danh sách hội thoại sidebar (hội thoại lẻ hoặc nhóm Tin nhắn từ người lạ).
@@ -284,6 +345,72 @@ pub fn build_sidebar_entries(
     entries
 }
 
+/// Đẩy các hội thoại đang có bản nháp (nhập chữ hoặc dán ảnh/tệp dở dang) lên đầu danh sách,
+/// sắp xếp theo thời gian chỉnh sửa nháp mới nhất giảm dần; giữ nguyên thứ tự tương đối của các mục còn lại.
+pub fn promote_draft_entries(
+    entries: &mut Vec<SidebarEntry>,
+    draft_timestamps: &HashMap<String, i64>,
+) {
+    if draft_timestamps.is_empty() || entries.len() <= 1 {
+        return;
+    }
+    let mut drafted: Vec<(i64, usize, SidebarEntry)> = Vec::new();
+    let mut rest: Vec<SidebarEntry> = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.drain(..).enumerate() {
+        let draft_ts = match &entry {
+            SidebarEntry::Thread(t) => draft_timestamps.get(&t.id).copied(),
+            SidebarEntry::StrangersGroup { .. } => None,
+        };
+        if let Some(ts) = draft_ts {
+            drafted.push((ts, idx, entry));
+        } else {
+            rest.push(entry);
+        }
+    }
+    if drafted.is_empty() {
+        *entries = rest;
+        return;
+    }
+    drafted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.reserve(drafted.len() + rest.len());
+    entries.extend(drafted.into_iter().map(|(_, _, e)| e));
+    entries.extend(rest);
+}
+
+fn format_draft_preview(draft: &crate::app::ThreadDraft, lang: Lang) -> String {
+    let text = draft
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let att_count = draft.pending_attachments.len();
+    if att_count > 0 {
+        let all_images = draft.pending_attachments.iter().all(|a| a.is_image);
+        let tag = if all_images {
+            if att_count == 1 {
+                t(lang, "[Ảnh]", "[Photo]").to_string()
+            } else if lang.is_en() {
+                format!("[{att_count} photos]")
+            } else {
+                format!("[{att_count} ảnh]")
+            }
+        } else if att_count == 1 {
+            t(lang, "[Tệp]", "[File]").to_string()
+        } else if lang.is_en() {
+            format!("[{att_count} attachments]")
+        } else {
+            format!("[{att_count} ảnh/tệp]")
+        };
+        if text.is_empty() {
+            tag
+        } else {
+            format!("{tag} {text}")
+        }
+    } else {
+        text
+    }
+}
+
 fn resolve_label_colors(label_ids: &[i64], map: &HashMap<i64, String>) -> Vec<String> {
     label_ids
         .iter()
@@ -340,16 +467,84 @@ fn format_tab_unread(n: i64) -> String {
 }
 
 fn push_recent_search(store: &mut AppStore, tid: String) {
+    let tid = tid.trim().to_string();
     if tid.is_empty() {
         return;
     }
     store.recent_searches.retain(|x| x != &tid);
     store.recent_searches.insert(0, tid);
     store.recent_searches.truncate(10);
+    store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
+    api::save_recent_searches(&store.recent_searches);
+}
+
+fn remove_recent_search(store: &mut AppStore, tid: &str) {
+    store.recent_searches.retain(|x| x != tid);
+    store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
+    api::save_recent_searches(&store.recent_searches);
+}
+
+fn clear_recent_searches(store: &mut AppStore) {
+    store.recent_searches.clear();
+    store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
+    api::save_recent_searches(&store.recent_searches);
+}
+
+/// Chỉ trả đúng các hội thoại người dùng thực sự đã tìm kiếm (`recent_ids`), không tự điền
+/// thêm hội thoại mới nhảy tin từ danh sách `all` vào mục "Tìm gần đây".
+fn resolve_recent_search_threads<'a>(
+    recent_ids: &[String],
+    all: &'a [api::Thread],
+) -> Vec<&'a api::Thread> {
+    let mut recents = Vec::new();
+    for rid in recent_ids {
+        if let Some(th) = all.iter().find(|x| &x.id == rid && !x.hidden) {
+            recents.push(th);
+        }
+    }
+    recents
 }
 
 fn is_four_digit_pin(q: &str) -> bool {
     q.len() == 4 && q.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Kiểm tra xem chuỗi tìm kiếm đã đủ độ dài số điện thoại chuẩn để tự động tra cứu ngay không cần bấm
+/// (chuẩn Zalo: số VN 10 chữ số bắt đầu bằng `0`, hoặc `84`/`+84` + 9 chữ số = 11 số, hoặc số quốc tế 10–11 số).
+fn is_auto_phone_query(q: &str) -> Option<String> {
+    let digits = looks_like_phone_query(q)?;
+    if (digits.starts_with('0') && digits.len() == 10)
+        || (digits.starts_with("84") && digits.len() == 11)
+        || (!digits.starts_with('0') && (10..=11).contains(&digits.len()))
+    {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Kiểm tra xem chuỗi tìm kiếm có phải là số điện thoại hợp lệ (9–12 chữ số, chấp nhận khoảng trắng/`-`/`.`/`+`) hay không.
+fn looks_like_phone_query(q: &str) -> Option<String> {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !body
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')'))
+    {
+        return None;
+    }
+    let digits: String = body.chars().filter(|c| c.is_ascii_digit()).collect();
+    if (9..=12).contains(&digits.len()) {
+        Some(digits)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,11 +560,23 @@ pub struct SidebarView {
     thread_scroll: UniformListScrollHandle,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
+    clear_trash_confirm: bool,
+    clear_trash_gen: u64,
+    clear_trash_closed_at: Option<Instant>,
+    pending_perm_del_key: Option<String>,
     recalled_filter_kind: usize,
     notif_filter: usize,
     search_seq: u64,
     search_loading: bool,
+    search_cursor: usize,
+    search_quick_targets: Vec<(String, bool)>,
+    phone_lookup_seq: u64,
+    phone_lookup_query: String,
+    phone_lookup_loading: bool,
+    phone_lookup_result: Option<api::UserProfileDetail>,
+    phone_lookup_error: String,
     last_search_sync: String,
+    last_recalled_search: String,
     last_search_open: bool,
     last_filter_key: (bool, bool, bool, bool, Option<i64>),
     last_lang: Lang,
@@ -409,6 +616,14 @@ impl SidebarView {
             window,
             Self::on_search_input_event,
         ));
+        // Bắt thêm thay đổi văn bản trực tiếp trong lúc đang gõ IME tiếng Việt (preedit/marked text
+        // không phát `InputEvent::Change` nhưng vẫn cập nhật `state.value()` + gọi `cx.notify()`).
+        subscriptions.push(cx.observe(&search_input, |this, inp, cx| {
+            let val = inp.read(cx).value().to_string();
+            if val != this.last_search_sync {
+                this.apply_search_query_change(val, cx);
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &recalled_search_input,
             window,
@@ -418,6 +633,13 @@ impl SidebarView {
                 }
             },
         ));
+        subscriptions.push(cx.observe(&recalled_search_input, |this, inp, cx| {
+            let val = inp.read(cx).value().to_string();
+            if val != this.last_recalled_search {
+                this.last_recalled_search = val;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
@@ -426,11 +648,23 @@ impl SidebarView {
             thread_scroll: UniformListScrollHandle::new(),
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
+            clear_trash_confirm: false,
+            clear_trash_gen: 0,
+            clear_trash_closed_at: None,
+            pending_perm_del_key: None,
             recalled_filter_kind: 0,
             notif_filter: 0,
             search_seq: 0,
             search_loading: false,
+            search_cursor: 0,
+            search_quick_targets: Vec::new(),
+            phone_lookup_seq: 0,
+            phone_lookup_query: String::new(),
+            phone_lookup_loading: false,
+            phone_lookup_result: None,
+            phone_lookup_error: String::new(),
             last_search_sync: initial_search,
+            last_recalled_search: String::new(),
             last_search_open: initial_search_open,
             last_filter_key: (false, false, false, false, None),
             last_lang: lang,
@@ -447,46 +681,59 @@ impl SidebarView {
     ) {
         match event {
             InputEvent::Focus => {
-                let need_contacts = self.store.update(cx, |s, cx| {
-                    s.search_open = true;
-                    cx.notify();
-                    s.friends.is_empty()
-                });
+                let (need_contacts, need_recents, sess_gen, load_ver) =
+                    self.store.update(cx, |s, cx| {
+                        s.search_open = true;
+                        let need_r = !s.recent_searches_loaded && s.logged_in;
+                        if need_r {
+                            s.recent_searches_loaded = true;
+                        }
+                        cx.notify();
+                        (
+                            s.friends.is_empty(),
+                            need_r,
+                            s.session_gen,
+                            s.recent_searches_version,
+                        )
+                    });
                 if need_contacts {
                     social_actions::load_contacts_now(self.store.clone(), cx);
+                }
+                if need_recents {
+                    let store_c = self.store.clone();
+                    cx.spawn(async move |_this, cx: &mut AsyncApp| {
+                        let loaded = spawn_bg(async move {
+                            tokio::task::spawn_blocking(api::load_recent_searches)
+                                .await
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !loaded.is_empty() {
+                            store_c.update(cx, |s, cx| {
+                                if !s.logged_in
+                                    || s.session_gen != sess_gen
+                                    || s.recent_searches_version != load_ver
+                                {
+                                    return;
+                                }
+                                for id in loaded {
+                                    if !s.recent_searches.iter().any(|x| x == &id) {
+                                        s.recent_searches.push(id);
+                                    }
+                                }
+                                s.recent_searches.truncate(10);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
             InputEvent::Change => {
                 let val = state.read(cx).value().to_string();
-                self.last_search_sync = val.clone();
-                let trimmed_empty = val.trim().is_empty();
-                self.store.update(cx, |s, cx| {
-                    s.search = val.clone();
-                    if trimmed_empty {
-                        s.pin_check_query.clear();
-                        s.pin_matched_tids.clear();
-                        s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
-                    } else {
-                        s.search_open = true;
-                        s.search_msg_filter = None;
-                    }
-                    s.global_msg_search_limit = 20;
-                    cx.notify();
-                });
-                crate::app::social_actions::schedule_pin_search_verify(
-                    self.store.clone(),
-                    val.clone(),
-                    cx,
-                );
-                if trimmed_empty {
-                    self.search_seq = self.search_seq.wrapping_add(1);
-                    self.search_loading = false;
-                    self.store.update(cx, |s, cx| {
-                        s.global_msg_search_hits.clear();
-                        cx.notify();
-                    });
-                } else {
-                    self.trigger_global_msg_search(val, cx);
+                if val != self.last_search_sync {
+                    self.apply_search_query_change(val, cx);
                 }
             }
             InputEvent::PressEnter { .. } => {
@@ -591,6 +838,35 @@ impl SidebarView {
                                 .detach();
                             }
                         }
+                    }
+                    return;
+                }
+                // Nếu người dùng gõ số điện thoại (9–12 chữ số) và nhấn Enter khi chưa có kết quả khớp cục bộ:
+                // gọi API chính thức `find_user_by_phone` (tôn trọng cài đặt quyền riêng tư Zalo).
+                if let Some(phone_digits) = looks_like_phone_query(&q) {
+                    if self.search_quick_targets.is_empty()
+                        && !self.phone_lookup_loading
+                        && self.phone_lookup_query != phone_digits
+                    {
+                        self.trigger_sidebar_phone_lookup(phone_digits, cx);
+                        return;
+                    }
+                }
+                // Nhấn Enter mở nhanh kết quả đang chọn bằng phím mũi tên (mặc định mục đầu tiên).
+                if let Some((target_id, is_friend_only)) = self
+                    .search_quick_targets
+                    .get(self.search_cursor)
+                    .or_else(|| self.search_quick_targets.first())
+                    .cloned()
+                {
+                    self.store.update(cx, |s, _| {
+                        push_recent_search(s, target_id.clone());
+                    });
+                    self.close_search(_window, cx);
+                    if is_friend_only {
+                        social_actions::open_direct_chat(self.store.clone(), target_id, cx);
+                    } else {
+                        chat_actions::select_thread(self.store.clone(), target_id, cx);
                     }
                 }
             }
@@ -717,9 +993,141 @@ impl SidebarView {
         .detach();
     }
 
+    /// Tự động tra cứu tài khoản Zalo theo SĐT sau debounce 320ms khi người dùng nhập đủ chữ số (chuẩn Zalo).
+    fn apply_search_query_change(&mut self, val: String, cx: &mut Context<Self>) {
+        self.last_search_sync = val.clone();
+        self.search_cursor = 0;
+        if looks_like_phone_query(&val).as_deref() != Some(self.phone_lookup_query.as_str()) {
+            self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+            self.phone_lookup_query.clear();
+            self.phone_lookup_loading = false;
+            self.phone_lookup_result = None;
+            self.phone_lookup_error.clear();
+        }
+        if let Some(auto_digits) = is_auto_phone_query(&val) {
+            if self.phone_lookup_query != auto_digits {
+                self.schedule_sidebar_phone_lookup(auto_digits, cx);
+            }
+        }
+        let trimmed_empty = val.trim().is_empty();
+        if trimmed_empty {
+            self.search_quick_targets.clear();
+        }
+        self.store.update(cx, |s, cx| {
+            s.search = val.clone();
+            if trimmed_empty {
+                s.pin_check_query.clear();
+                s.pin_matched_tids.clear();
+                s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+            } else {
+                s.search_open = true;
+                s.search_msg_filter = None;
+            }
+            s.global_msg_search_limit = 20;
+            cx.notify();
+        });
+        crate::app::social_actions::schedule_pin_search_verify(
+            self.store.clone(),
+            val.clone(),
+            cx,
+        );
+        if trimmed_empty {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.search_loading = false;
+            self.store.update(cx, |s, cx| {
+                s.global_msg_search_hits.clear();
+                cx.notify();
+            });
+        } else {
+            self.trigger_global_msg_search(val, cx);
+        }
+    }
+
+    fn schedule_sidebar_phone_lookup(&mut self, phone_digits: String, cx: &mut Context<Self>) {
+        self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+        let seq = self.phone_lookup_seq;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(320))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.phone_lookup_seq != seq {
+                    return;
+                }
+                let cur = view.search_input.read(cx).value().to_string();
+                if is_auto_phone_query(&cur).as_deref() == Some(phone_digits.as_str())
+                    && view.phone_lookup_query != phone_digits
+                {
+                    view.trigger_sidebar_phone_lookup(phone_digits, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_sidebar_phone_lookup(&mut self, phone_digits: String, cx: &mut Context<Self>) {
+        if phone_digits.is_empty() {
+            return;
+        }
+        let (logged_in, sess_gen) = {
+            let s = self.store.read(cx);
+            (s.logged_in, s.session_gen)
+        };
+        if !logged_in {
+            return;
+        }
+        self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+        let seq = self.phone_lookup_seq;
+        self.phone_lookup_query = phone_digits.clone();
+        self.phone_lookup_loading = true;
+        self.phone_lookup_result = None;
+        self.phone_lookup_error.clear();
+        cx.notify();
+
+        let store = self.store.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let phone_bg = phone_digits.clone();
+            let res = spawn_bg(async move { api::find_user_by_phone(&phone_bg).await }).await;
+            let _ = this.update(cx, |view, cx| {
+                let s = store.read(cx);
+                if !s.logged_in
+                    || s.session_gen != sess_gen
+                    || view.phone_lookup_seq != seq
+                    || view.phone_lookup_query != phone_digits
+                {
+                    return;
+                }
+                view.phone_lookup_loading = false;
+                match res {
+                    Ok(Ok(user)) => {
+                        view.phone_lookup_result = Some(user);
+                        view.phone_lookup_error.clear();
+                    }
+                    Ok(Err(err)) => {
+                        view.phone_lookup_result = None;
+                        view.phone_lookup_error = err;
+                    }
+                    Err(err) => {
+                        view.phone_lookup_result = None;
+                        view.phone_lookup_error = err.to_string();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
+        self.search_cursor = 0;
+        self.search_quick_targets.clear();
+        self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+        self.phone_lookup_query.clear();
+        self.phone_lookup_loading = false;
+        self.phone_lookup_result = None;
+        self.phone_lookup_error.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -741,6 +1149,8 @@ impl SidebarView {
     fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
+        self.search_cursor = 0;
+        self.search_quick_targets.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -782,8 +1192,15 @@ impl SidebarView {
             active_id,
             labels,
             all_threads,
+            draft_timestamps,
         ) = {
             let s = self.store.read(cx);
+            let draft_timestamps: HashMap<String, i64> = s
+                .thread_drafts
+                .iter()
+                .filter(|(_, d)| !d.is_empty())
+                .map(|(k, d)| (k.clone(), d.updated_at))
+                .collect();
             (
                 s.search.clone(),
                 s.search_open,
@@ -799,6 +1216,7 @@ impl SidebarView {
                 s.active.clone(),
                 s.conv_labels.clone(),
                 s.threads.clone(),
+                draft_timestamps,
             )
         };
 
@@ -818,10 +1236,14 @@ impl SidebarView {
             .collect();
 
         // Chuẩn Zalo gốc: hội thoại đã ẩn KHÔNG BAO GIỜ hiện trong danh sách sidebar,
-        // chỉ hiện hội thoại có hoạt động thực sự (ghim / chưa đọc / Cloud / có tin cuối / đang mở).
+        // chỉ hiện hội thoại có hoạt động thực sự (ghim / chưa đọc / Cloud / có tin cuối / đang mở / có nháp).
         let visible_pool: Vec<api::Thread> = all_threads
             .iter()
-            .filter(|th| !th.hidden && is_active_conversation(th, active_id.as_deref()))
+            .filter(|th| {
+                !th.hidden
+                    && (is_active_conversation(th, active_id.as_deref())
+                        || draft_timestamps.contains_key(&th.id))
+            })
             .cloned()
             .collect();
 
@@ -891,6 +1313,33 @@ impl SidebarView {
                     window.focus(&fh, cx);
                 }),
             )
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                match key {
+                    "down" => {
+                        let len = this.search_quick_targets.len();
+                        if len > 0 {
+                            cx.stop_propagation();
+                            this.search_cursor = (this.search_cursor + 1).min(len - 1);
+                            cx.notify();
+                        }
+                    }
+                    "up" => {
+                        if !this.search_quick_targets.is_empty() {
+                            cx.stop_propagation();
+                            this.search_cursor = this.search_cursor.saturating_sub(1);
+                            cx.notify();
+                        }
+                    }
+                    "escape" => {
+                        if this.store.read(cx).search_open {
+                            cx.stop_propagation();
+                            this.close_search(window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }))
             .child(search_icon_el)
             .child(
                 div().flex_1().min_w_0().child(
@@ -1055,7 +1504,7 @@ impl SidebarView {
                             })
                             .border_1()
                             .border_color(if active {
-                                hexa(0x0b7cff, 0.26)
+                                hexa(pal.accent_rgb, 0.26)
                             } else {
                                 gpui::transparent_black()
                             })
@@ -1109,7 +1558,7 @@ impl SidebarView {
                 })
                 .border_1()
                 .border_color(if prior_active {
-                    hexa(0x0b7cff, 0.26)
+                    hexa(pal.accent_rgb, 0.26)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1166,7 +1615,7 @@ impl SidebarView {
                 })
                 .border_1()
                 .border_color(if other_active {
-                    hexa(0x0b7cff, 0.26)
+                    hexa(pal.accent_rgb, 0.26)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1207,28 +1656,110 @@ impl SidebarView {
                 ));
             }
 
-            let filter_lit = filter_open || only_unread || only_groups || active_label.is_some();
+            let has_active_filter = only_unread || only_groups || active_label.is_some();
+            let filter_lit = filter_open || has_active_filter;
+            let active_label_obj = active_label.and_then(|lid| labels.iter().find(|l| l.id == lid));
+            let (filter_btn_label, active_tint) = if let Some(lb) = active_label_obj {
+                (lb.text.clone(), parse_hex_color(&lb.color, pal.accent))
+            } else if only_unread && only_groups {
+                (t(lang, "Chưa đọc·Nhóm", "Unread·Grp").to_string(), pal.accent)
+            } else if only_unread {
+                (t(lang, "Chưa đọc", "Unread").to_string(), pal.accent)
+            } else if only_groups {
+                (t(lang, "Nhóm", "Groups").to_string(), pal.accent)
+            } else {
+                (t(lang, "Phân loại", "Filter").to_string(), pal.accent)
+            };
+            let mut active_bg = active_tint;
+            active_bg.a = if pal.is_dark { 0.22 } else { 0.14 };
+            let mut active_bd = active_tint;
+            active_bd.a = 0.44;
+            let filter_fg = if has_active_filter {
+                if pal.is_dark { hex(0xf3f8ff) } else { active_tint }
+            } else if filter_open {
+                pal.accent_fg
+            } else {
+                pal.muted
+            };
+            let tooltip_text = if has_active_filter {
+                if lang.is_en() {
+                    format!("Filtering: {filter_btn_label} (click × to clear)")
+                } else {
+                    format!("Đang lọc: {filter_btn_label} (bấm × để xoá lọc)")
+                }
+            } else {
+                t(lang, "Phân loại & lọc hội thoại", "Filter & labels").to_string()
+            };
+
             let st_f = self.store.clone();
+            let st_f_clear = self.store.clone();
+            let left_icon_slot: AnyElement = if has_active_filter {
+                div()
+                    .id("side-filter-quick-clear")
+                    .size(px(18.0))
+                    .rounded_full()
+                    .bg(active_tint)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(lang, "Xoá nhanh bộ lọc", "Clear active filter"))
+                            .build(window, cx)
+                    })
+                    .hover(|s| s.opacity(0.82))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_f_clear.update(cx, |s, cx| {
+                            s.only_unread = false;
+                            s.only_groups = false;
+                            s.label_filter = None;
+                            s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Close, 10.0, hex(0xffffff)))
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(
+                        IconKind::Filter,
+                        13.0,
+                        if filter_open { pal.accent_fg } else { pal.muted },
+                    ))
+                    .into_any_element()
+            };
+
             let filter_btn = div()
                 .id("side-filter-toggle")
+                .w(px(96.0))
                 .h(px(28.0))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .px(px(9.0))
+                .gap(px(5.0))
+                .px(px(6.0))
                 .rounded_full()
-                .tooltip(move |window, cx| {
-                    Tooltip::new(t(lang, "Phân loại & lọc hội thoại", "Filter & labels"))
-                        .build(window, cx)
-                })
-                .bg(if filter_lit {
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .bg(if has_active_filter {
+                    active_bg
+                } else if filter_open {
                     pal.accent_soft
                 } else {
                     gpui::transparent_black()
                 })
                 .border_1()
-                .border_color(if filter_lit {
-                    hexa(0x0b7cff, 0.26)
+                .border_color(if has_active_filter {
+                    active_bd
+                } else if filter_open {
+                    hexa(pal.accent_rgb, 0.28)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1238,9 +1769,15 @@ impl SidebarView {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if filter_lit { pal.accent_fg } else { pal.muted })
+                .text_color(filter_fg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(pal.surface2).text_color(pal.text))
+                .hover(move |s| {
+                    if has_active_filter {
+                        s.opacity(0.92)
+                    } else {
+                        s.bg(pal.surface2).text_color(pal.text)
+                    }
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     st_f.update(cx, |s, cx| {
@@ -1248,12 +1785,14 @@ impl SidebarView {
                         cx.notify();
                     });
                 })
-                .child(icon(
-                    IconKind::Filter,
-                    13.0,
-                    if filter_lit { pal.accent_fg } else { pal.muted },
-                ))
-                .child(t(lang, "Phân loại", "Filter"));
+                .child(left_icon_slot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(filter_btn_label),
+                );
 
             let mut tabs_row = div()
                 .w_full()
@@ -1295,134 +1834,13 @@ impl SidebarView {
 
             tabs_row = tabs_row.child(div().flex_1()).child(filter_btn);
             head = head.child(tabs_row);
-
-            // Thanh chip lọc (Tất cả + Chưa đọc + Nhóm + Thẻ phân loại + Quản lý thẻ)
-            if filter_open || only_unread || only_groups || active_label.is_some() {
-                let st_all = self.store.clone();
-                let all_on = !only_unread && !only_groups && active_label.is_none();
-                let mut filter_chips = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(5.0))
-                    .pt(px(2.0))
-                    .child(filter_chip_el(
-                        "filter-chip-all",
-                        t(lang, "Tất cả", "All"),
-                        None,
-                        all_on,
-                        pal,
-                        move |_, cx| {
-                            st_all.update(cx, |s, cx| {
-                                s.only_unread = false;
-                                s.only_groups = false;
-                                s.label_filter = None;
-                                cx.notify();
-                            });
-                        },
-                    ));
-
-                let st_unr = self.store.clone();
-                filter_chips = filter_chips.child(filter_chip_el(
-                    "filter-chip-unread",
-                    t(lang, "Chưa đọc", "Unread"),
-                    None,
-                    only_unread,
-                    pal,
-                    move |_, cx| {
-                        st_unr.update(cx, |s, cx| {
-                            s.only_unread = !s.only_unread;
-                            cx.notify();
-                        });
-                    },
-                ));
-
-                let st_grp_f = self.store.clone();
-                filter_chips = filter_chips.child(filter_chip_el(
-                    "filter-chip-groups",
-                    t(lang, "Nhóm", "Groups"),
-                    None,
-                    only_groups,
-                    pal,
-                    move |_, cx| {
-                        st_grp_f.update(cx, |s, cx| {
-                            s.only_groups = !s.only_groups;
-                            cx.notify();
-                        });
-                    },
-                ));
-
-                for lb in &labels {
-                    let lid = lb.id;
-                    let lb_on = active_label == Some(lid);
-                    let dot_color = parse_hex_color(&lb.color, pal.accent);
-                    let st_lb = self.store.clone();
-                    filter_chips = filter_chips.child(filter_chip_el(
-                        ElementId::Name(SharedString::from(format!("filter-chip-lb-{lid}"))),
-                        lb.text.clone(),
-                        Some(dot_color),
-                        lb_on,
-                        pal,
-                        move |_, cx| {
-                            st_lb.update(cx, |s, cx| {
-                                s.label_filter = if s.label_filter == Some(lid) {
-                                    None
-                                } else {
-                                    Some(lid)
-                                };
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-
-                // Nút Quản lý phân loại (Tạo / Đổi tên / Đổi màu / Xoá thẻ theo API gốc Zalo)
-                let st_mgr = self.store.clone();
-                filter_chips = filter_chips.child(
-                    div()
-                        .id("filter-chip-manage-labels")
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded_full()
-                        .bg(pal.surface2)
-                        .border_1()
-                        .border_color(pal.border)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.accent_fg)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pal.accent_soft).border_color(pal.accent))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(t(
-                                lang,
-                                "Quản lý thẻ phân loại (Thêm / Sửa / Xoá)",
-                                "Manage labels (Create / Rename / Delete)",
-                            ))
-                            .build(window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            st_mgr.update(cx, |s, cx| {
-                                s.label_manager_open = true;
-                                cx.notify();
-                            });
-                        })
-                        .child(icon(IconKind::Edit, 11.0, pal.accent_fg))
-                        .child(t(lang, "Quản lý", "Manage")),
-                );
-                head = head.child(filter_chips);
-            }
         }
 
         // --- Thân danh sách: Search Mode HOẶC danh sách hội thoại ảo hoá ---
         let body: AnyElement = if in_search_mode {
             self.render_search_results(q, search_scope, &all_threads, &label_color_map, pal, lang, cx)
         } else {
-            let entries = build_sidebar_entries(
+            let mut entries = build_sidebar_entries(
                 &visible_pool,
                 tab_other,
                 stranger_mode,
@@ -1430,6 +1848,7 @@ impl SidebarView {
                 only_groups,
                 active_label,
             );
+            promote_draft_entries(&mut entries, &draft_timestamps);
 
             let mut list_col = div().flex_1().min_h_0().w_full().flex().flex_col();
 
@@ -1544,13 +1963,49 @@ impl SidebarView {
                 .w_full()
                 .h_full();
 
-                list_col = list_col.child(vlist);
+                let thumb_bg = if pal.is_dark {
+                    hexa(0x94a3b8, 0.34)
+                } else {
+                    hexa(0x64748b, 0.30)
+                };
+                let thumb_hover = if pal.is_dark {
+                    hexa(0xcbd5e1, 0.56)
+                } else {
+                    hexa(0x475569, 0.52)
+                };
+                let thumb_active = if pal.is_dark {
+                    hexa(0xe2e8f0, 0.72)
+                } else {
+                    hexa(0x334155, 0.68)
+                };
+                let sidebar_scrollbar = Scrollbar::vertical(&self.thread_scroll)
+                    .id("sidebar-threads-scrollbar")
+                    .mode(ScrollbarMode::Always)
+                    .styles(move |styles| {
+                        styles
+                            .track(|s| s.bg(gpui::transparent_black()))
+                            .thumb(move |s| s.bg(thumb_bg))
+                            .thumb_hover(move |s| s.bg(thumb_hover))
+                            .thumb_active(move |s| s.bg(thumb_active))
+                    });
+
+                list_col = list_col.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(vlist)
+                        .child(sidebar_scrollbar),
+                );
             }
 
             list_col.into_any_element()
         };
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1621,6 +2076,8 @@ impl SidebarView {
 
         // --- Trường hợp 1: Chưa nhập từ khoá -> Lọc nhanh (Nhắc bạn / Biểu cảm) & Tìm gần đây ---
         if q.is_empty() {
+            self.search_quick_targets.clear();
+            self.search_cursor = 0;
             let mentions_on = active_msg_filter == Some("mentions");
             let reacts_on = active_msg_filter == Some("reactions");
 
@@ -1777,29 +2234,40 @@ impl SidebarView {
                 return scroll.into_any_element();
             }
 
-            // Tìm gần đây (ẩn hoàn toàn hội thoại ẩn chưa mở khoá).
-            let mut recents: Vec<&api::Thread> = Vec::new();
-            for rid in &recent_ids {
-                if let Some(th) = all.iter().find(|x| &x.id == rid && !x.hidden) {
-                    recents.push(th);
-                }
-            }
-            for th in all.iter().filter(|x| !x.hidden) {
-                if recents.len() >= 10 {
-                    break;
-                }
-                if !recents.iter().any(|r| r.id == th.id) {
-                    recents.push(th);
-                }
-            }
+            // Tìm gần đây: chỉ hiển thị các hội thoại người dùng thực sự từng tìm
+            // (ẩn hoàn toàn hội thoại ẩn chưa mở khoá, không tự chèn hội thoại vừa có tin mới).
+            let recents = resolve_recent_search_threads(&recent_ids, all);
 
-            scroll = scroll.child(
-                div()
-                    .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(4.0))
-                    .child(section_title(t(lang, "Tìm gần đây", "Recent"), pal)),
-            );
+            let mut hdr = div()
+                .px(px(12.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_title(t(lang, "Tìm gần đây", "Recent"), pal));
+            if !recents.is_empty() {
+                hdr = hdr.child(
+                    div()
+                        .id("sr-recent-clear-all")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface2).text_color(pal.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.store.update(cx, |s, cx| {
+                                clear_recent_searches(s);
+                                cx.notify();
+                            });
+                        }))
+                        .child(t(lang, "Xoá tất cả", "Clear all")),
+                );
+            }
+            scroll = scroll.child(hdr);
 
             if recents.is_empty() {
                 scroll = scroll.child(centered_note(
@@ -1843,6 +2311,7 @@ impl SidebarView {
                         );
                     }
 
+                    let tid_rm = th.id.clone();
                     scroll = scroll.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -1876,6 +2345,33 @@ impl SidebarView {
                                     .text_color(pal.text)
                                     .truncate()
                                     .child(th.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "sr-recent-rm-{}",
+                                        th.id
+                                    ))))
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let id_del = tid_rm.clone();
+                                        this.store.update(cx, |s, cx| {
+                                            remove_recent_search(s, &id_del);
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child(icon(IconKind::Close, 11.5, pal.muted)),
                             ),
                     );
                 }
@@ -1904,7 +2400,7 @@ impl SidebarView {
             Vec::new()
         };
 
-        let matched_threads: Vec<&api::Thread> = if scope != 3 {
+        let mut matched_threads: Vec<&api::Thread> = if scope != 3 {
             all.iter()
                 .filter(|th| thread_matches_search_query(th, &q, true))
                 .filter(|th| match scope {
@@ -1917,13 +2413,16 @@ impl SidebarView {
         } else {
             Vec::new()
         };
+        matched_threads.sort_by_key(|th| search_thread_rank(th, &q));
 
+        let q_fold = fold_vi_search(&q);
         let matched_friends: Vec<&api::FriendItem> = if scope == 0 || scope == 1 {
             friends
                 .iter()
                 .filter(|f| {
-                    (f.name.to_lowercase().contains(&q)
-                        || f.zalo_name.to_lowercase().contains(&q)
+                    (fold_vi_search(&f.name).contains(&q_fold)
+                        || (!f.zalo_name.is_empty()
+                            && fold_vi_search(&f.zalo_name).contains(&q_fold))
                         || f.uid.contains(&q))
                         && !matched_threads.iter().any(|th| th.id == f.uid)
                         && !hidden_uids.contains(&f.uid)
@@ -1947,11 +2446,214 @@ impl SidebarView {
         let msg_shown = global_limit.min(msg_total);
         let has_more_msgs = msg_shown < msg_total;
 
+        let phone_candidate = if scope == 0 || scope == 1 {
+            looks_like_phone_query(&q)
+        } else {
+            None
+        };
+
         let nothing = matched_threads.is_empty()
             && matched_friends.is_empty()
             && matched_msgs.is_empty()
             && pin_unlock_matches.is_empty()
+            && phone_candidate.is_none()
             && !self.search_loading;
+
+        // 0) Tìm tài khoản Zalo qua số điện thoại chính thức (`/api/friend/profile/get`, #33)
+        if let Some(phone_digits) = phone_candidate {
+            let searched_same = self.phone_lookup_query == phone_digits;
+            let mut phone_sec = div()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title(
+                    t(lang, "Tìm qua số điện thoại", "Find by phone number"),
+                    pal,
+                ));
+
+            if searched_same && self.phone_lookup_loading {
+                phone_sec = phone_sec.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(pal.surface2)
+                        .text_size(px(12.5))
+                        .text_color(pal.muted)
+                        .child(t(
+                            lang,
+                            "Đang tìm tài khoản Zalo…",
+                            "Looking up Zalo account…",
+                        )),
+                );
+            } else if searched_same && self.phone_lookup_result.is_some() {
+                if let Some(ref u) = self.phone_lookup_result {
+                    let uid_card = u.uid.clone();
+                    let name_card = if u.name.trim().is_empty() {
+                        u.zalo_name.clone()
+                    } else {
+                        u.name.clone()
+                    };
+                    let av_card = u.avatar.clone();
+                    let av = render_avatar(
+                        &self.store,
+                        &av_card,
+                        &name_card,
+                        38.0,
+                        u.online,
+                        pal,
+                        cx,
+                    );
+                    let uid_chat = uid_card.clone();
+                    let name_chat = name_card.clone();
+                    let av_chat = av_card.clone();
+                    let st_card = self.store.clone();
+                    let st_chat = self.store.clone();
+                    let sub_lbl = if u.is_friend {
+                        t(lang, "Bạn bè", "Friend")
+                    } else {
+                        t(lang, "Người dùng Zalo", "Zalo user")
+                    };
+                    phone_sec = phone_sec.child(
+                        div()
+                            .id("sr-phone-result")
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_card.update(cx, |s, cx| {
+                                    s.person_card = Some(api::GroupMember {
+                                        uid: uid_card.clone(),
+                                        global: String::new(),
+                                        name: name_card.clone(),
+                                        avatar: av_card.clone(),
+                                        admin: false,
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .child(av)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .truncate()
+                                            .child(name_chat.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(sub_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sr-phone-chat-btn")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        let uid_open = uid_chat.clone();
+                                        api::seed_user_mini(&uid_open, "", &name_chat, &av_chat);
+                                        this.close_search(window, cx);
+                                        social_actions::open_direct_chat(
+                                            st_chat.clone(),
+                                            uid_open,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(t(lang, "Nhắn tin", "Message")),
+                            ),
+                    );
+                }
+            } else {
+                let digits_go = phone_digits.clone();
+                let label = if lang.is_en() {
+                    format!("Search Zalo account for \"{q}\"")
+                } else {
+                    format!("Tìm tài khoản Zalo cho số \"{q}\"")
+                };
+                phone_sec = phone_sec.child(
+                    div()
+                        .id("sr-phone-lookup-btn")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(hexa(pal.accent_rgb, 0.28))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.trigger_sidebar_phone_lookup(digits_go.clone(), cx);
+                        }))
+                        .child(icon(IconKind::Phone, 15.0, pal.accent_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(icon(IconKind::ChevronRight, 12.0, pal.accent_fg)),
+                );
+                if searched_same && !self.phone_lookup_error.is_empty() {
+                    phone_sec = phone_sec.child(
+                        div()
+                            .px(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(pal.danger)
+                            .child(self.phone_lookup_error.clone()),
+                    );
+                }
+            }
+            scroll = scroll.child(phone_sec);
+        }
 
         // 1) Mục ưu tiên nếu vừa nhập đúng PIN 4 số: Hội thoại ẩn (N)
         if !pin_unlock_matches.is_empty() {
@@ -2069,6 +2771,23 @@ impl SidebarView {
             return scroll.into_any_element();
         }
 
+        // Cập nhật danh sách mục tiêu chọn nhanh bằng phím mũi tên Lên/Xuống + Enter.
+        let mut quick_targets: Vec<(String, bool)> = Vec::new();
+        for th in matched_threads.iter().take(30) {
+            quick_targets.push((th.id.clone(), false));
+        }
+        for f in &matched_friends {
+            quick_targets.push((f.uid.clone(), true));
+        }
+        self.search_quick_targets = quick_targets;
+        if self.search_quick_targets.is_empty() {
+            self.search_cursor = 0;
+        } else if self.search_cursor >= self.search_quick_targets.len() {
+            self.search_cursor = self.search_quick_targets.len() - 1;
+        }
+        let kb_cursor = self.search_cursor;
+        let mut quick_idx = 0usize;
+
         // 2) Hội thoại khớp
         if !matched_threads.is_empty() {
             scroll = scroll.child(
@@ -2087,7 +2806,9 @@ impl SidebarView {
                     )),
             );
             for th in matched_threads.iter().take(30) {
-                let is_active = active_id.as_deref() == Some(th.id.as_str());
+                let is_active =
+                    quick_idx == kb_cursor || active_id.as_deref() == Some(th.id.as_str());
+                quick_idx += 1;
                 let t_labels = resolve_label_colors(&th.label_ids, label_color_map);
                 let row = render_thread_row(
                     &self.store,
@@ -2122,6 +2843,8 @@ impl SidebarView {
                     )),
             );
             for f in matched_friends {
+                let is_kb_sel = quick_idx == kb_cursor;
+                quick_idx += 1;
                 let uid = f.uid.clone();
                 let av = render_avatar(
                     &self.store,
@@ -2150,6 +2873,7 @@ impl SidebarView {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
+                        .when(is_kb_sel, |el| el.bg(pal.accent_soft))
                         .cursor_pointer()
                         .hover(move |s| s.bg(pal.surface2))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2539,8 +3263,9 @@ impl SidebarView {
                     cx.stop_propagation();
                     st.update(cx, |s, cx| {
                         s.contacts_tab = idx;
-                        if s.compact_layout {
+                        if s.compact_layout || s.collapsed_drawer_open {
                             s.compact_sidebar_open = false;
+                            s.collapsed_drawer_open = false;
                         }
                         cx.notify();
                     });
@@ -3178,9 +3903,9 @@ impl SidebarView {
             .rounded(px(10.0))
             .bg(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.13)
+                    hexa(pal.accent_rgb, 0.13)
                 } else {
-                    hexa(0x0068ff, 0.08)
+                    hexa(pal.accent_rgb, 0.08)
                 }
             } else {
                 pal.surface
@@ -3188,9 +3913,9 @@ impl SidebarView {
             .border_1()
             .border_color(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x3b9eff, 0.40)
+                    pal.accent_border
                 } else {
-                    hexa(0x0068ff, 0.28)
+                    hexa(pal.accent_rgb, 0.28)
                 }
             } else {
                 pal.line_soft
@@ -3315,12 +4040,13 @@ impl SidebarView {
                 s.unlocked_hidden.clone(),
             )
         };
-        let rec_query = self
+        let rec_query_raw = self
             .recalled_search_input
             .read(cx)
             .value()
             .trim()
-            .to_lowercase();
+            .to_string();
+        let rec_query = fold_vi_search(&rec_query_raw);
         let rec_filter = self.recalled_filter_kind;
         let locked_hidden_tids: HashSet<&str> = all_threads
             .iter()
@@ -3361,10 +4087,10 @@ impl SidebarView {
                     .map(|t| t.name.as_str())
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| x.thread_name.trim());
-                tname.to_lowercase().contains(&rec_query)
-                    || x.sender.to_lowercase().contains(&rec_query)
-                    || x.text.to_lowercase().contains(&rec_query)
-                    || x.file_title.to_lowercase().contains(&rec_query)
+                fold_vi_search(tname).contains(&rec_query)
+                    || fold_vi_search(&x.sender).contains(&rec_query)
+                    || fold_vi_search(&x.text).contains(&rec_query)
+                    || fold_vi_search(&x.file_title).contains(&rec_query)
             })
             .cloned()
             .collect();
@@ -3381,7 +4107,11 @@ impl SidebarView {
             .cloned()
             .collect();
         hidden_threads.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
+        let trashed_only_count = trashed_msgs.iter().filter(|x| x.trashed).count();
         let trash_total = trashed_msgs.len() + hidden_threads.len();
+        if trashed_only_count == 0 {
+            self.clear_trash_confirm = false;
+        }
         let cur_sub = self.trash_sub_tab;
         let showing = if cur_sub == 0 {
             &recalled_msgs
@@ -3421,10 +4151,12 @@ impl SidebarView {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(9.0))
-                            .child(icon(
+                            .child(div().flex_shrink_0().child(icon(
                                 if cur_sub == 0 {
                                     IconKind::History
                                 } else {
@@ -3432,9 +4164,11 @@ impl SidebarView {
                                 },
                                 18.0,
                                 pal.accent_fg,
-                            ))
+                            )))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -3442,6 +4176,7 @@ impl SidebarView {
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
+                                            .truncate()
                                             .child(if cur_sub == 0 {
                                                 t(lang, "Tin nhắn thu hồi", "Recalled messages")
                                             } else {
@@ -3452,33 +4187,235 @@ impl SidebarView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.muted)
+                                            .truncate()
                                             .child(count_lbl),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .id("trash-refresh-btn")
-                            .size(px(30.0))
-                            .rounded(px(8.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pal.surface3))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(t(
-                                    lang,
-                                    "Quét lại tin thu hồi & thùng rác",
-                                    "Rescan recalled & trash",
-                                ))
-                                .build(window, cx)
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(cur_sub == 1 && trashed_only_count > 0, |el| {
+                                let open = self.clear_trash_confirm;
+                                let gen = self.clear_trash_gen;
+                                let st_clr = self.store.clone();
+                                let btn = div()
+                                    .id("trash-clear-all")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(if open {
+                                        hexa(0xf05d67, 0.22)
+                                    } else {
+                                        hexa(0xf05d67, 0.12)
+                                    })
+                                    .border_1()
+                                    .border_color(if open {
+                                        hexa(0xf05d67, 0.45)
+                                    } else {
+                                        hexa(0xf05d67, 0.28)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
+                                    .when(!open, |b| {
+                                        b.tooltip(move |window, cx| {
+                                            Tooltip::new(t(
+                                                lang,
+                                                "Xoá hẳn toàn bộ tin trong thùng rác",
+                                                "Permanently delete all trash items",
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.clear_trash_closed_at.take().is_some_and(|at| {
+                                            at.elapsed() < Duration::from_millis(300)
+                                        }) {
+                                            return;
+                                        }
+                                        this.clear_trash_confirm = !this.clear_trash_confirm;
+                                        if this.clear_trash_confirm {
+                                            this.clear_trash_gen =
+                                                this.clear_trash_gen.wrapping_add(1);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon(IconKind::Trash, 12.0, pal.danger))
+                                    .child(t(lang, "Dọn sạch", "Clear"));
+
+                                let mut wrap = div().relative().flex_shrink_0().child(btn);
+                                if open {
+                                    let popover = div()
+                                        .id("trash-clear-popover")
+                                        .absolute()
+                                        .top(px(34.0))
+                                        .right(px(-36.0))
+                                        .w(px(236.0))
+                                        .p(px(11.0))
+                                        .rounded(px(12.0))
+                                        .bg(pal.glass)
+                                        .border_1()
+                                        .border_color(pal.border_strong)
+                                        .shadow(vec![BoxShadow {
+                                            color: hexa(
+                                                0x000000,
+                                                if pal.is_dark { 0.44 } else { 0.16 },
+                                            ),
+                                            offset: point(px(0.0), px(8.0)),
+                                            blur_radius: px(22.0),
+                                            spread_radius: px(0.0),
+                                            inset: false,
+                                        }])
+                                        .occlude()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(9.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            if this.clear_trash_confirm {
+                                                this.clear_trash_confirm = false;
+                                                this.clear_trash_closed_at = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.text)
+                                                        .child(if lang.is_en() {
+                                                            format!(
+                                                                "Delete {trashed_only_count} items permanently?"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Xoá hẳn {trashed_only_count} tin trong thùng rác?"
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(pal.muted)
+                                                        .child(t(
+                                                            lang,
+                                                            "Không thể khôi phục sau khi xoá. Tin nhắn ẩn vẫn được giữ lại.",
+                                                            "Cannot be undone. Hidden messages will be kept.",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("trash-clear-cancel")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(pal.surface2)
+                                                        .border_1()
+                                                        .border_color(pal.border)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.text2)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(pal.surface3))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.clear_trash_confirm = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(t(lang, "Huỷ", "Cancel")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("trash-clear-confirm")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(pal.danger)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(hex(0xffffff))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.clear_trash_confirm = false;
+                                                                chat_actions::clear_all_trashed_msgs_now(
+                                                                    st_clr.clone(),
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(t(lang, "Xoá hẳn", "Delete")),
+                                                ),
+                                        )
+                                        .with_animation(
+                                            ("trash-clear-pop", gen),
+                                            Animation::new(Duration::from_millis(160))
+                                                .with_easing(|t| 1.0 - (1.0 - t).powi(4)),
+                                            |el, delta| {
+                                                el.opacity(delta).mt(px((1.0 - delta) * -6.0))
+                                            },
+                                        );
+                                    wrap = wrap.child(gpui::deferred(popover).with_priority(30));
+                                }
+                                el.child(wrap)
                             })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                chat_actions::refresh_hidden_msgs_now(st_ref.clone(), cx);
-                            })
-                            .child(icon(IconKind::Refresh, 15.0, pal.text2)),
+                            .child(
+                                div()
+                                    .id("trash-refresh-btn")
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(
+                                            lang,
+                                            "Quét lại tin thu hồi & thùng rác",
+                                            "Rescan recalled & trash",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        chat_actions::refresh_hidden_msgs_now(st_ref.clone(), cx);
+                                    })
+                                    .child(icon(IconKind::Refresh, 15.0, pal.text2)),
+                            ),
                     ),
             )
             .child(
@@ -3519,6 +4456,7 @@ impl SidebarView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.trash_sub_tab = 0;
+                                this.clear_trash_confirm = false;
                                 cx.notify();
                             }))
                             .child(icon(
@@ -3694,8 +4632,8 @@ impl SidebarView {
                     t(lang, "Thùng rác trống", "Trash is empty"),
                     t(
                         lang,
-                        "Chuột phải tin nhắn → Tuỳ chọn khác → Chuyển vào Thùng rác hoặc Ẩn tin nhắn.",
-                        "Right-click a message → More options → Move to Trash or Hide message.",
+                        "Chuột phải tin nhắn → Ẩn tin nhắn, hoặc Tuỳ chọn khác → Xóa chỉ ở phía tôi / Chuyển vào Thùng rác.",
+                        "Right-click a message → Hide message, or More options → Delete for me / Move to Trash.",
                     ),
                 )
             };
@@ -3788,6 +4726,7 @@ impl SidebarView {
                                     st_open.update(cx, |s, cx| {
                                         s.rail_tab = 0;
                                         s.compact_sidebar_open = false;
+                                        s.collapsed_drawer_open = false;
                                         cx.notify();
                                     });
                                     chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
@@ -3872,7 +4811,7 @@ impl SidebarView {
                     })
                     .unwrap_or_else(|| item.thread_id.clone());
                 let snippet: String = if !item.file_title.is_empty() {
-                    format!("[Tệp] {}", item.file_title)
+                    format!("{} {}", t(lang, "[Tệp]", "[File]"), item.file_title)
                 } else if !item.text.trim().is_empty() {
                     item.text.chars().take(110).collect()
                 } else if !item.media_url.is_empty() {
@@ -3978,6 +4917,7 @@ impl SidebarView {
                             st_main.update(cx, |s, cx| {
                                 s.rail_tab = 0;
                                 s.compact_sidebar_open = false;
+                                s.collapsed_drawer_open = false;
                                 if item_jump.hidden {
                                     s.reveal_hidden_msgs = true;
                                 }
@@ -4205,6 +5145,14 @@ impl SidebarView {
                     .child(col_main);
 
                 if cur_sub == 1 {
+                    let st_perm_del = self.store.clone();
+                    let item_perm_del = item.clone();
+                    let mut btn_col = div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(4.0))
+                        .flex_shrink_0();
                     let restore_btn = div()
                         .id(ElementId::Name(SharedString::from(format!(
                             "trash-restore-{cur_sub}-{idx}-{}",
@@ -4244,7 +5192,104 @@ impl SidebarView {
                         })
                         .child(icon(IconKind::RotateCw, 12.0, pal.accent_fg))
                         .child(t(lang, "Khôi phục", "Restore"));
-                    card = card.child(restore_btn);
+                    btn_col = btn_col.child(restore_btn);
+                    if item.trashed {
+                        let del_key = format!(
+                            "{}:{}:{}:{}",
+                            item.thread_id, item.msg_id, item.cli_id, item.ts
+                        );
+                        let is_armed = self.pending_perm_del_key.as_deref() == Some(del_key.as_str());
+                        let del_key_click = del_key.clone();
+                        let view_del = cx.entity().clone();
+                        let view_del_out = cx.entity().clone();
+                        let mut perm_btn = div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "trash-perm-del-{cur_sub}-{idx}-{}",
+                                item.ts
+                            ))))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(if is_armed {
+                                pal.danger
+                            } else {
+                                hexa(0xf05d67, 0.12)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .font_weight(if is_armed {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_armed { hex(0xffffff) } else { pal.danger })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if is_armed {
+                                    s.bg(hexa(0xf05d67, 0.90))
+                                } else {
+                                    s.bg(hexa(0xf05d67, 0.22))
+                                }
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let locked = {
+                                    let s = st_perm_del.read(cx);
+                                    s.threads.iter().any(|th| {
+                                        th.id == item_perm_del.thread_id
+                                            && th.hidden
+                                            && !s.unlocked_hidden.contains(&th.id)
+                                    })
+                                };
+                                if locked {
+                                    return;
+                                }
+                                if !is_armed {
+                                    view_del.update(cx, |this, cx| {
+                                        this.pending_perm_del_key = Some(del_key_click.clone());
+                                        cx.notify();
+                                    });
+                                    return;
+                                }
+                                view_del.update(cx, |this, cx| {
+                                    this.pending_perm_del_key = None;
+                                    cx.notify();
+                                });
+                                chat_actions::permanently_delete_trashed_msg_now(
+                                    st_perm_del.clone(),
+                                    item_perm_del.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(
+                                IconKind::Trash,
+                                11.5,
+                                if is_armed { hex(0xffffff) } else { pal.danger },
+                            ))
+                            .child(if is_armed {
+                                t(lang, "Xác nhận?", "Confirm?")
+                            } else {
+                                t(lang, "Xoá hẳn", "Delete")
+                            });
+                        if is_armed {
+                            let expected_key = del_key;
+                            perm_btn = perm_btn.on_mouse_down_out(move |_, _, cx| {
+                                view_del_out.update(cx, |this, cx| {
+                                    if this.pending_perm_del_key.as_deref()
+                                        == Some(expected_key.as_str())
+                                    {
+                                        this.pending_perm_del_key = None;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                        btn_col = btn_col.child(perm_btn);
+                    }
+                    card = card.child(btn_col);
                 }
 
                 list = list.child(card);
@@ -4302,6 +5347,26 @@ impl SidebarView {
             .child(list)
             .into_any_element()
     }
+
+    /// Trả về `true` nếu sidebar đang mở popover cục bộ (xác nhận dọn thùng rác / xoá hẳn).
+    pub fn has_open_popover(&self) -> bool {
+        self.clear_trash_confirm || self.pending_perm_del_key.is_some()
+    }
+
+    /// Đóng popover xác nhận cục bộ trong sidebar khi nhấn `Escape`.
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.clear_trash_confirm {
+            self.clear_trash_confirm = false;
+            cx.notify();
+            return true;
+        }
+        if self.pending_perm_del_key.is_some() {
+            self.pending_perm_del_key = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
 }
 
 impl Render for SidebarView {
@@ -4319,6 +5384,11 @@ impl Render for SidebarView {
                 s.compact_layout,
             )
         };
+
+        if rail_tab != 4 {
+            self.clear_trash_confirm = false;
+            self.pending_perm_del_key = None;
+        }
 
         if store_search_open && !self.last_search_open {
             let fh = self.search_input.focus_handle(cx);
@@ -4350,13 +5420,7 @@ impl Render for SidebarView {
 
         let live_vw = f64::from(window.viewport_size().width);
         let effective_vw = if live_vw > 100.0 { live_vw } else { viewport.0 };
-        let sidebar_w = if compact_layout {
-            (effective_vw as f32 - 64.0 - 44.0).clamp(SIDEBAR_COMPACT_WIDTH_PX, 324.0)
-        } else if effective_vw < 1060.0 {
-            286.0
-        } else {
-            SIDEBAR_WIDTH_PX
-        };
+        let sidebar_w = compute_sidebar_width(compact_layout, effective_vw);
 
         let mut root = div()
             .id("main-sidebar")
@@ -4527,13 +5591,26 @@ fn render_thread_row(
         p
     };
 
-    let preview_icon = preview_parts(&stripped_last).map(|(ic, _)| preview_icon_kind(ic));
+    let is_e2ee_preview = stripped_last == "[Tin nhắn mã hoá đầu cuối]"
+        || api::is_e2ee_ciphertext(&stripped_last);
+    let preview_icon = if is_e2ee_preview {
+        Some(IconKind::Lock)
+    } else {
+        preview_parts(&stripped_last).map(|(ic, _)| preview_icon_kind(ic))
+    };
     let preview = if stripped_last.is_empty() {
         if thread.group {
             t(lang, "Nhóm", "Group").to_string()
         } else {
             t(lang, "Chưa có tin nhắn", "No messages yet").to_string()
         }
+    } else if is_e2ee_preview {
+        t(
+            lang,
+            "Tin nhắn được mã hoá đầu cuối",
+            "End-to-end encrypted message",
+        )
+        .to_string()
     } else if let Some(loc) = localize_preview(&stripped_last, lang) {
         loc.to_string()
     } else {
@@ -4547,20 +5624,7 @@ fn render_thread_row(
     let has_unread = thread.unread > 0 && !active;
 
     let avatar_el = render_thread_avatar(store, thread, is_online, pal, cx);
-    let st_profile = store.clone();
-    let tid_av = tid.clone();
-    let avatar_btn = div()
-        .id(ElementId::Name(SharedString::from(format!(
-            "{id_prefix}-av-{tid}"
-        ))))
-        .flex_shrink_0()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            social_actions::open_thread_profile(st_profile.clone(), tid_av.clone(), cx);
-        })
-        .child(avatar_el);
+    let avatar_btn = div().flex_shrink_0().child(avatar_el);
 
     // Hàng 1: Tên (13.5px) + OA/Ghim + Thời gian (10.5px faint) khớp 1:1 `.tname`/`.ttime` trên `main`
     let name_color = if (active || has_unread) && pal.is_dark {
@@ -4630,27 +5694,54 @@ fn render_thread_row(
         );
     }
 
-    if let Some(ico) = preview_icon {
-        sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
-    }
+    let active_draft = store
+        .read(cx)
+        .thread_drafts
+        .get(&thread.id)
+        .filter(|d| !d.is_empty())
+        .cloned();
 
-    let preview_full = if sender_prefix.is_empty() {
-        preview
+    if let Some(draft) = active_draft {
+        sub_row = sub_row.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.danger)
+                .child(t(lang, "Chưa gửi:", "Draft:")),
+        );
+        let draft_preview = format_draft_preview(&draft, lang);
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &draft_preview,
+            12.5,
+            pal.text2,
+            FontWeight::NORMAL,
+            cx,
+        ));
     } else {
-        format!("{sender_prefix}{preview}")
-    };
-    sub_row = sub_row.child(render_inline_preview_text(
-        store,
-        &preview_full,
-        12.5,
-        if has_unread { pal.text2 } else { pal.muted },
-        if has_unread {
-            FontWeight::MEDIUM
+        if let Some(ico) = preview_icon {
+            sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
+        }
+
+        let preview_full = if sender_prefix.is_empty() {
+            preview
         } else {
-            FontWeight::NORMAL
-        },
-        cx,
-    ));
+            format!("{sender_prefix}{preview}")
+        };
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &preview_full,
+            12.5,
+            if has_unread { pal.text2 } else { pal.muted },
+            if has_unread {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            },
+            cx,
+        ));
+    }
 
     if thread.muted {
         sub_row = sub_row.child(icon(IconKind::Mute, 12.0, pal.faint));
@@ -4706,9 +5797,9 @@ fn render_thread_row(
     };
     let row_border = if active {
         if pal.is_dark {
-            hexa(0x3f9bff, 0.28)
+            hexa(pal.accent_rgb, 0.28)
         } else {
-            hexa(0x0068ff, 0.24)
+            hexa(pal.accent_rgb, 0.24)
         }
     } else {
         gpui::transparent_black()
@@ -5244,6 +6335,326 @@ fn render_icon_empty_state(
         .into_any_element()
 }
 
+/// Tính bề rộng cột Sidebar nhất quán giữa `SidebarView` và overlay bộ lọc trên `RootShell`.
+pub(crate) fn compute_sidebar_width(compact_layout: bool, effective_vw: f64) -> f32 {
+    if compact_layout {
+        (effective_vw as f32 - 64.0 - 44.0).clamp(SIDEBAR_COMPACT_WIDTH_PX, 324.0)
+    } else if effective_vw < 1060.0 {
+        286.0
+    } else {
+        SIDEBAR_WIDTH_PX
+    }
+}
+
+/// Dropdown Phân loại nổi trên tầng `RootShell` (backdrop toàn cửa sổ chặn cả chuột trái/phải,
+/// nằm DƯỚI mọi Context Menu & Modal toàn cục để không bao giờ đè lên Modal/Menu khác).
+pub(crate) fn render_side_filter_overlay(
+    store: &Entity<AppStore>,
+    left_px: f32,
+    top_px: f32,
+    width_px: f32,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let (
+        pal,
+        lang,
+        open,
+        only_unread,
+        only_groups,
+        active_label,
+        labels,
+    ) = {
+        let s = store.read(cx);
+        let in_search = s.search_open || !s.search.trim().is_empty();
+        let show = s.rail_tab == 0 && !in_search && s.side_filter_open;
+        if !show {
+            return None;
+        }
+        (
+            palette(&s.shell_settings.theme),
+            s.lang(),
+            show,
+            s.only_unread,
+            s.only_groups,
+            s.label_filter,
+            s.conv_labels.clone(),
+        )
+    };
+    if !open {
+        return None;
+    }
+
+    let st_backdrop_l = store.clone();
+    let st_backdrop_r = store.clone();
+    let st_all = store.clone();
+    let st_unr = store.clone();
+    let st_grp_f = store.clone();
+    let st_mgr = store.clone();
+    let all_on = !only_unread && !only_groups && active_label.is_none();
+
+    let quick_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(filter_chip_el(
+            "filter-chip-all",
+            t(lang, "Tất cả", "All"),
+            None,
+            all_on,
+            pal,
+            move |_, cx| {
+                st_all.update(cx, |s, cx| {
+                    s.only_unread = false;
+                    s.only_groups = false;
+                    s.label_filter = None;
+                    s.side_filter_open = false;
+                    cx.notify();
+                });
+            },
+        ))
+        .child(filter_chip_el(
+            "filter-chip-unread",
+            t(lang, "Chưa đọc", "Unread"),
+            None,
+            only_unread,
+            pal,
+            move |_, cx| {
+                st_unr.update(cx, |s, cx| {
+                    s.only_unread = !s.only_unread;
+                    cx.notify();
+                });
+            },
+        ))
+        .child(filter_chip_el(
+            "filter-chip-groups",
+            t(lang, "Nhóm", "Groups"),
+            None,
+            only_groups,
+            pal,
+            move |_, cx| {
+                st_grp_f.update(cx, |s, cx| {
+                    s.only_groups = !s.only_groups;
+                    cx.notify();
+                });
+            },
+        ));
+
+    let mut labels_list = div()
+        .id("side-filter-labels-scroll")
+        .w_full()
+        .max_h(px(210.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(3.0));
+
+    if labels.is_empty() {
+        labels_list = labels_list.child(
+            div()
+                .py(px(10.0))
+                .px(px(6.0))
+                .text_size(px(12.0))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Chưa có thẻ phân loại nào",
+                    "No classification labels yet",
+                )),
+        );
+    } else {
+        for lb in &labels {
+            let lid = lb.id;
+            let lb_on = active_label == Some(lid);
+            let dot_color = parse_hex_color(&lb.color, pal.accent);
+            let st_lb = store.clone();
+            let mut row_bg = dot_color;
+            row_bg.a = if pal.is_dark { 0.18 } else { 0.12 };
+            labels_list = labels_list.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "filter-dd-lb-{lid}"
+                    ))))
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if lb_on {
+                        row_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if lb_on { row_bg } else { pal.surface2 }))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_lb.update(cx, |s, cx| {
+                            s.label_filter = if s.label_filter == Some(lid) {
+                                None
+                            } else {
+                                Some(lid)
+                            };
+                            s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .size(px(9.0))
+                            .rounded_full()
+                            .bg(dot_color)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .font_weight(if lb_on {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(pal.text)
+                            .truncate()
+                            .child(lb.text.clone()),
+                    )
+                    .when(lb_on, |el| el.child(icon(IconKind::Check, 13.0, dot_color))),
+            );
+        }
+    }
+
+    let footer_mgr = div()
+        .id("filter-dd-manage-labels")
+        .w_full()
+        .px(px(12.0))
+        .py(px(9.0))
+        .border_t_1()
+        .border_color(pal.border)
+        .bg(pal.surface2)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.surface3))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            st_mgr.update(cx, |s, cx| {
+                s.side_filter_open = false;
+                s.label_manager_open = true;
+                cx.notify();
+            });
+        })
+        .child(icon(IconKind::Edit, 13.0, pal.accent_fg))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_fg)
+                .child(t(lang, "Quản lý thẻ phân loại", "Manage labels")),
+        )
+        .child(icon(IconKind::ChevronRight, 12.0, pal.muted));
+
+    let dropdown_card = div()
+        .id("side-filter-dropdown-card")
+        .absolute()
+        .top(px(top_px))
+        .left(px(left_px))
+        .w(px(width_px))
+        .rounded(px(12.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow_lg()
+        .overflow_hidden()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(11.0))
+                .pt(px(10.0))
+                .pb(px(9.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.muted)
+                        .child(t(lang, "Lọc nhanh", "Quick filters")),
+                )
+                .child(quick_row),
+        )
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.muted)
+                        .child(t(lang, "Thẻ phân loại", "Labels")),
+                )
+                .child(labels_list),
+        )
+        .child(footer_mgr)
+        .with_animation(
+            "side-filter-dropdown-enter",
+            Animation::new(Duration::from_millis(160)).with_easing(|t| 1.0 - (1.0 - t).powi(4)),
+            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -6.0)),
+        );
+
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(
+                div()
+                    .id("side-filter-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_backdrop_l.update(cx, |s, cx| {
+                            s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_backdrop_r.update(cx, |s, cx| {
+                            s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(dropdown_card)
+            .into_any_element(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Kiểm thử đơn vị bộ lọc hội thoại & mã PIN ẩn trò chuyện
 // ---------------------------------------------------------------------------
@@ -5567,5 +6978,243 @@ mod tests {
         assert!(!is_four_digit_pin("123"));
         assert!(!is_four_digit_pin("12345"));
         assert!(!is_four_digit_pin("12a4"));
+    }
+
+    #[test]
+    fn promote_draft_entries_moves_active_drafts_to_top_by_recency() {
+        let pinned = api::Thread {
+            id: "pinned".into(),
+            pinned: true,
+            last: "hello".into(),
+            last_ts: 100,
+            ..Default::default()
+        };
+        let newest = api::Thread {
+            id: "newest".into(),
+            is_friend: true,
+            last: "tin moi".into(),
+            last_ts: 900,
+            ..Default::default()
+        };
+        let older_a = api::Thread {
+            id: "g_ios".into(),
+            group: true,
+            last: "tin cu".into(),
+            last_ts: 300,
+            ..Default::default()
+        };
+        let older_b = api::Thread {
+            id: "g_music".into(),
+            group: true,
+            last: "nhac".into(),
+            last_ts: 200,
+            ..Default::default()
+        };
+
+        let mut entries = vec![
+            SidebarEntry::Thread(pinned.clone()),
+            SidebarEntry::Thread(newest.clone()),
+            SidebarEntry::Thread(older_a.clone()),
+            SidebarEntry::Thread(older_b.clone()),
+        ];
+
+        let mut drafts = HashMap::new();
+        drafts.insert("g_ios".to_string(), 1000);
+        drafts.insert("g_music".to_string(), 2000);
+        promote_draft_entries(&mut entries, &drafts);
+
+        assert_eq!(
+            entries,
+            vec![
+                SidebarEntry::Thread(older_b),
+                SidebarEntry::Thread(older_a),
+                SidebarEntry::Thread(pinned),
+                SidebarEntry::Thread(newest),
+            ]
+        );
+    }
+
+    #[test]
+    fn format_draft_preview_handles_text_and_pasted_images() {
+        let mut d = crate::app::ThreadDraft {
+            text: "  hello\nworld  ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "hello world");
+
+        d.pending_attachments.push(crate::app::PendingAttachment {
+            path: "a.png".into(),
+            name: "a.png".into(),
+            preview_url: "a.png".into(),
+            is_image: true,
+        });
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh] hello world");
+
+        d.text.clear();
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh]");
+        assert_eq!(format_draft_preview(&d, Lang::En), "[Photo]");
+    }
+
+    #[test]
+    fn recent_search_threads_only_includes_actual_searches() {
+        let mut t1 = api::Thread::default();
+        t1.id = "u1".into();
+        t1.name = "Alice".into();
+        let mut t2 = api::Thread::default();
+        t2.id = "g1".into();
+        t2.name = "Active Group".into();
+        let mut hidden = api::Thread::default();
+        hidden.id = "h1".into();
+        hidden.name = "Secret".into();
+        hidden.hidden = true;
+
+        let all = vec![t1, t2, hidden];
+        // Chưa tìm gì -> danh sách Tìm gần đây phải rỗng, không tự lấy hội thoại đang có tin mới.
+        assert!(resolve_recent_search_threads(&[], &all).is_empty());
+
+        // Chỉ trả đúng hội thoại đã tìm và không bị ẩn.
+        let picked = resolve_recent_search_threads(&["u1".into(), "h1".into()], &all);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "u1");
+    }
+
+    #[test]
+    fn stranger_thread_exits_strangers_once_user_has_messaged() {
+        let incoming_only = api::Thread {
+            id: "s_in".into(),
+            is_friend: false,
+            last_mine: false,
+            has_my_msg: false,
+            ..Default::default()
+        };
+        assert!(is_stranger_thread(&incoming_only));
+
+        let replied_last_mine = api::Thread {
+            id: "s_mine".into(),
+            is_friend: false,
+            last_mine: true,
+            has_my_msg: false,
+            ..Default::default()
+        };
+        assert!(!is_stranger_thread(&replied_last_mine));
+
+        // Đã từng nhắn tin qua lại (dù tin cuối là của đối phương) -> không quay lại Người lạ.
+        let replied_earlier = api::Thread {
+            id: "s_hist".into(),
+            is_friend: false,
+            last_mine: false,
+            has_my_msg: true,
+            ..Default::default()
+        };
+        assert!(!is_stranger_thread(&replied_earlier));
+    }
+
+    #[test]
+    fn search_ranking_prioritizes_personal_name_matches_over_groups_and_last_msg() {
+        let group_new = api::Thread {
+            id: "g1".into(),
+            name: "Cộng Đồng MMO Việt Nam".into(),
+            group: true,
+            last_ts: 9000,
+            ..Default::default()
+        };
+        let group_last_only = api::Thread {
+            id: "g2".into(),
+            name: "Cloud247.vn".into(),
+            group: true,
+            last: "Nam: Check Proxy".into(),
+            last_ts: 9500,
+            ..Default::default()
+        };
+        let oa_match = api::Thread {
+            id: "oa1".into(),
+            name: "Vietnam Post".into(),
+            oa: true,
+            last_ts: 8000,
+            ..Default::default()
+        };
+        let person_old = api::Thread {
+            id: "u1".into(),
+            name: "Nguyễn Hoài Nam".into(),
+            is_friend: true,
+            last_ts: 1000,
+            ..Default::default()
+        };
+        let mut list = vec![&group_last_only, &group_new, &oa_match, &person_old];
+        list.sort_by_key(|th| search_thread_rank(th, "nam"));
+        let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "g1", "oa1", "g2"]);
+
+        // Cùng khớp cá nhân: người nhắn gần đây nhất đứng trước người chưa có tin nhắn (`last_ts == 0`),
+        // và khớp trọn từ (`quân`) đứng trước khớp một phần (`quang`).
+        let quan_empty = api::Thread {
+            id: "u_empty".into(),
+            name: "Quân".into(),
+            is_friend: true,
+            last_ts: 0,
+            ..Default::default()
+        };
+        let quan_recent = api::Thread {
+            id: "u_recent".into(),
+            name: "Quân - web".into(),
+            is_friend: false,
+            last_ts: 5000,
+            ..Default::default()
+        };
+        let quan_older = api::Thread {
+            id: "u_older".into(),
+            name: "Anh Quân Phạm".into(),
+            is_friend: true,
+            last_ts: 4000,
+            ..Default::default()
+        };
+        let quang_newest = api::Thread {
+            id: "u_quang".into(),
+            name: "Phạm Quang Huy".into(),
+            is_friend: true,
+            last_ts: 6000,
+            ..Default::default()
+        };
+        let mut qlist = vec![&quan_empty, &quang_newest, &quan_older, &quan_recent];
+        qlist.sort_by_key(|th| search_thread_rank(th, "quân"));
+        let qids: Vec<&str> = qlist.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(qids, vec!["u_recent", "u_older", "u_quang", "u_empty"]);
+    }
+
+    #[test]
+    fn phone_query_detector_accepts_vn_numbers_and_rejects_pins_or_names() {
+        assert_eq!(
+            looks_like_phone_query("0912 345 678").as_deref(),
+            Some("0912345678")
+        );
+        assert_eq!(
+            looks_like_phone_query("+84 912-345-678").as_deref(),
+            Some("84912345678")
+        );
+        assert_eq!(looks_like_phone_query("1234"), None);
+        assert_eq!(looks_like_phone_query("09123abc78"), None);
+        assert_eq!(looks_like_phone_query("Nguyễn An"), None);
+        assert_eq!(
+            is_auto_phone_query("0346849351").as_deref(),
+            Some("0346849351")
+        );
+        assert_eq!(
+            is_auto_phone_query("+84 346 849 351").as_deref(),
+            Some("84346849351")
+        );
+        assert_eq!(is_auto_phone_query("034684935"), None);
+    }
+
+    #[test]
+    fn fold_vi_search_handles_nfc_nfd_and_d_stroke() {
+        assert_eq!(fold_vi_search("Anh Tú Atus"), "anh tu atus");
+        assert_eq!(fold_vi_search("Đô La"), "do la");
+        assert_eq!(fold_vi_search("Mẹ Tú Tôm"), "me tu tom");
+        // NFD decomposed Vietnamese (`u` + combining acute, `o` + combining circumflex)
+        assert_eq!(fold_vi_search("Tu\u{0301}"), "tu");
+        assert_eq!(fold_vi_search("Đo\u{0302} La"), "do la");
+        assert!(fold_vi_search("Anh Tú Atus").contains(&fold_vi_search("tú")));
+        assert!(fold_vi_search("Anh Tú Atus").contains(&fold_vi_search("tu\u{0301}")));
+        assert!(fold_vi_search("Đô La").contains(&fold_vi_search("đô")));
     }
 }

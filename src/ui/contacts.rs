@@ -275,6 +275,7 @@ pub struct ContactsPaneView {
     phone_searching: bool,
     phone_found: Option<api::UserProfileDetail>,
     phone_error: String,
+    last_search_query: String,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
 }
@@ -313,6 +314,14 @@ impl ContactsPaneView {
                 cx.notify();
             }),
         );
+        // Hỗ trợ lọc trực tiếp khi đang gõ IME tiếng Việt (preedit không phát InputEvent::Change).
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
         subs.push(
             cx.subscribe_in(&phone_input, window, |this, _inp, ev: &InputEvent, _w, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -353,6 +362,7 @@ impl ContactsPaneView {
             phone_searching: false,
             phone_found: None,
             phone_error: String::new(),
+            last_search_query: String::new(),
             last_lang: lang,
             _subscriptions: subs,
         }
@@ -418,7 +428,7 @@ impl ContactsPaneView {
     fn render_top_bar(&self, pal: Palette, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
         let tab = s.contacts_tab;
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let only_online = self.only_online;
         let online_cnt = s.friends.iter().filter(|f| f.online).count();
         let shown_friends = s
@@ -427,15 +437,18 @@ impl ContactsPaneView {
             .filter(|f| !only_online || f.online)
             .filter(|f| {
                 query.is_empty()
-                    || f.name.to_lowercase().contains(&query)
-                    || f.zalo_name.to_lowercase().contains(&query)
+                    || crate::ui::sidebar::fold_vi_search(&f.name).contains(&query)
+                    || (!f.zalo_name.is_empty()
+                        && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&query))
             })
             .count();
         let groups_cnt = s
             .threads
             .iter()
             .filter(|th| th.group)
-            .filter(|th| query.is_empty() || th.name.to_lowercase().contains(&query))
+            .filter(|th| {
+                query.is_empty() || crate::ui::sidebar::fold_vi_search(&th.name).contains(&query)
+            })
             .count();
         let incoming_cnt = s.incoming_reqs.iter().filter(|r| r.incoming).count();
         let sent_cnt = s.sent_reqs.len();
@@ -674,7 +687,7 @@ impl ContactsPaneView {
                 s.friends.iter().filter(|f| f.online).count(),
             )
         };
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let only_online = self.only_online;
         let sort_az = self.sort_az;
 
@@ -687,8 +700,9 @@ impl ContactsPaneView {
                 .filter(|f| !only_online || f.online)
                 .filter(|f| {
                     query.is_empty()
-                        || f.name.to_lowercase().contains(&query)
-                        || f.zalo_name.to_lowercase().contains(&query)
+                        || crate::ui::sidebar::fold_vi_search(&f.name).contains(&query)
+                        || (!f.zalo_name.is_empty()
+                            && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&query))
                 })
                 .collect();
             rows.sort_by(|a, b| {
@@ -1060,7 +1074,7 @@ impl ContactsPaneView {
         lang: Lang,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let threads_len = self.store.read(cx).threads.len();
         let gkey = (threads_len, query.clone());
         if self.cached_groups_key != gkey {
@@ -1070,7 +1084,10 @@ impl ContactsPaneView {
                 .threads
                 .iter()
                 .filter(|th| th.group)
-                .filter(|th| query.is_empty() || th.name.to_lowercase().contains(&query))
+                .filter(|th| {
+                    query.is_empty()
+                        || crate::ui::sidebar::fold_vi_search(&th.name).contains(&query)
+                })
                 .cloned()
                 .collect();
             let gl = groups.len();
@@ -2336,8 +2353,7 @@ pub struct CreateGroupModalView {
     name_input: Entity<InputState>,
     search_input: Entity<InputState>,
     selected: HashSet<String>,
-    list_state: ListState,
-    last_list_len: usize,
+    last_search_fold: String,
     was_open: bool,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -2363,30 +2379,44 @@ impl CreateGroupModalView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            if !store.read(cx).create_group_open {
+            let open = store.read(cx).create_group_open;
+            if !open {
+                let was_open = this.was_open;
                 this.was_open = false;
                 this.selected.clear();
+                this.last_search_fold.clear();
+                if !was_open {
+                    return;
+                }
             }
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&name_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
+            cx.subscribe_in(&search_input, window, |this, inp, _ev: &InputEvent, _w, cx| {
+                let fold = crate::ui::sidebar::fold_vi_search(inp.read(cx).value().trim());
+                this.last_search_fold = fold;
                 cx.notify();
             }),
         );
-        subs.push(
-            cx.subscribe_in(&search_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
+        // Chỉ re-render khi chuỗi đã bỏ dấu đổi và không đang gõ dấu IME preedit tiếng Việt.
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let st = inp.read(cx);
+            if st.is_composing() {
+                return;
+            }
+            let fold = crate::ui::sidebar::fold_vi_search(st.value().trim());
+            if fold != this.last_search_fold {
+                this.last_search_fold = fold;
                 cx.notify();
-            }),
-        );
+            }
+        }));
 
         Self {
             store,
             name_input,
             search_input,
             selected: HashSet::new(),
-            list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
-            last_list_len: 0,
+            last_search_fold: String::new(),
             was_open: false,
             last_lang: lang,
             _subscriptions: subs,
@@ -2396,13 +2426,15 @@ impl CreateGroupModalView {
 
 impl Render for CreateGroupModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, lang, theme, friends) = {
+        let (open, lang, theme, mut friends, friends_loading, threads) = {
             let s = self.store.read(cx);
             (
                 s.create_group_open,
                 s.lang(),
                 s.shell_settings.theme.clone(),
                 s.friends.clone(),
+                s.friends_loading,
+                s.threads.clone(),
             )
         };
 
@@ -2411,15 +2443,24 @@ impl Render for CreateGroupModalView {
             return div().into_any_element();
         }
 
-        if !self.was_open {
+        let freshly_opened = !self.was_open;
+        if freshly_opened {
             self.was_open = true;
             self.selected.clear();
+            self.last_search_fold.clear();
             self.name_input
                 .update(cx, |st, cx| st.set_value("", window, cx));
             self.search_input
                 .update(cx, |st, cx| st.set_value("", window, cx));
-            if friends.is_empty() {
-                social_actions::load_contacts_now(self.store.clone(), cx);
+            let search_in = self.search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                search_in.update(cx, |st, cx| st.focus(window, cx));
+            });
+            if friends.is_empty() && !friends_loading {
+                let st_load = self.store.clone();
+                cx.defer(move |cx| {
+                    social_actions::load_contacts_now(st_load, cx);
+                });
             }
         }
 
@@ -2449,107 +2490,316 @@ impl Render for CreateGroupModalView {
             });
         }
 
+        // Bổ sung các liên hệ cá nhân (không ẩn bằng PIN) từ hội thoại gần đây nếu danh bạ chưa có/đang nạp.
+        let mut seen_uids: HashSet<String> = friends.iter().map(|f| f.uid.clone()).collect();
+        for th in threads {
+            if !th.group
+                && !th.oa
+                && !th.cloud
+                && !th.hidden
+                && !th.id.trim().is_empty()
+                && seen_uids.insert(th.id.clone())
+            {
+                friends.push(api::FriendItem {
+                    uid: th.id,
+                    name: th.name,
+                    avatar: th.avatar,
+                    online: th.presence == "online",
+                    ..Default::default()
+                });
+            }
+        }
+
         let pal = palette(&theme);
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
-        let rows: Vec<api::FriendItem> = friends
-            .into_iter()
-            .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
+        let total_friends = friends.len();
+        let selected_friends: Vec<api::FriendItem> = friends
+            .iter()
+            .filter(|f| self.selected.contains(&f.uid))
+            .cloned()
             .collect();
+        let q_raw = if freshly_opened {
+            String::new()
+        } else {
+            self.search_input.read(cx).value().trim().to_string()
+        };
+        let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
+        let has_letters = q_raw.chars().any(|c| c.is_alphabetic());
+        let q_digits: String = if has_letters {
+            String::new()
+        } else {
+            q_raw.chars().filter(|c| c.is_ascii_digit()).collect()
+        };
+        let mut rows: Vec<api::FriendItem> = friends
+            .into_iter()
+            .filter(|f| {
+                if q_fold.is_empty() {
+                    return true;
+                }
+                if crate::ui::sidebar::fold_vi_search(&f.name).contains(&q_fold)
+                    || (!f.zalo_name.is_empty()
+                        && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&q_fold))
+                {
+                    return true;
+                }
+                if !q_digits.is_empty() && !f.phone.trim().is_empty() {
+                    let p_digits: String =
+                        f.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if p_digits.contains(&q_digits) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
+        rows.sort_by_key(|f| crate::ui::sidebar::fold_vi_search(&f.name));
         let count = self.selected.len();
 
         let st_close_bg = self.store.clone();
         let st_close_hdr = self.store.clone();
         let st_close_btn = self.store.clone();
 
+        const MAX_PICKER_ROWS: usize = 400;
         let list: AnyElement = if rows.is_empty() {
+            let empty_msg = if total_friends == 0 && friends_loading {
+                t(lang, "Đang tải danh sách bạn bè…", "Loading friends list…")
+            } else if !q_fold.is_empty() {
+                t(
+                    lang,
+                    "Không tìm thấy bạn bè phù hợp",
+                    "No matching friends found",
+                )
+            } else {
+                t(lang, "Chưa có bạn bè trong danh bạ", "No friends in contacts")
+            };
             div()
                 .id("create-group-friend-list")
-                .h(px(280.0))
-                .py(px(20.0))
+                .h(px(310.0))
+                .py(px(28.0))
                 .text_center()
                 .text_size(px(12.5))
                 .text_color(pal.muted)
-                .child(t(
-                    lang,
-                    "Đang tải danh sách bạn bè…",
-                    "Loading friends list…",
-                ))
+                .child(empty_msg)
                 .into_any_element()
         } else {
-            if self.last_list_len != rows.len() {
-                self.last_list_len = rows.len();
-                self.list_state.reset(rows.len());
-            }
-            let rows_rc = Rc::new(rows);
-            let selected_rc = Rc::new(self.selected.clone());
-            let store_item = self.store.clone();
-            let view_entity = cx.entity().clone();
-            let vlist = list(self.list_state.clone(), move |ix, _window, cx| {
-                let Some(f) = rows_rc.get(ix) else {
-                    return div().into_any_element();
-                };
-                let is_on = selected_rc.contains(&f.uid);
+            let total_matches = rows.len();
+            let mut scroll_col = div()
+                .id("create-group-friend-list")
+                .h(px(310.0))
+                .w_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for f in rows.into_iter().take(MAX_PICKER_ROWS) {
+                let is_on = self.selected.contains(&f.uid);
                 let uid_toggle = f.uid.clone();
                 let uid_key = f.uid.clone();
-                let view_click = view_entity.clone();
-                let av = render_avatar(&store_item, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                let av = render_avatar(&self.store, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                let sub = (!f.zalo_name.trim().is_empty()
+                    && f.zalo_name.trim() != f.name.trim())
+                .then(|| f.zalo_name.clone());
+                scroll_col = scroll_col.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "cg-row-{uid_key}"
+                        ))))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(if is_on { pal.accent_soft } else { pal.surface2 })
+                        .border_1()
+                        .border_color(if is_on { pal.accent } else { pal.border })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.selected.remove(&uid_toggle) {
+                                this.selected.insert(uid_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(checkbox_circle(is_on, pal))
+                        .child(av)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(f.name.clone()),
+                                )
+                                .when_some(sub, |el, zn| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(zn),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            if total_matches > MAX_PICKER_ROWS {
+                scroll_col = scroll_col.child(
+                    div()
+                        .py(px(8.0))
+                        .text_center()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(t(
+                            lang,
+                            "Còn nhiều bạn bè khác, hãy nhập tên để thu hẹp.",
+                            "More contacts match, type a name to narrow down.",
+                        )),
+                );
+            }
+            scroll_col.into_any_element()
+        };
+
+        let mut picked_col = div()
+            .id("cg-picked-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if selected_friends.is_empty() {
+            picked_col = picked_col.child(
                 div()
-                    .w_full()
-                    .pb(px(4.0))
+                    .py(px(28.0))
+                    .px(px(10.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Chọn tối thiểu 2 bạn bè ở cột bên trái",
+                        "Pick at least 2 friends on the left",
+                    )),
+            );
+        } else {
+            for f in &selected_friends {
+                let uid_rm = f.uid.clone();
+                let view_rm = cx.entity().clone();
+                let av_sm = render_avatar(&self.store, &f.avatar, &f.name, 24.0, false, pal, cx);
+                picked_col = picked_col.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "cg-sel-{}",
+                            f.uid
+                        ))))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(av_sm)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(f.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "cg-sel-rm-{}",
+                                    f.uid
+                                ))))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    let u = uid_rm.clone();
+                                    view_rm.update(cx, |this, cx| {
+                                        this.selected.remove(&u);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Close, 11.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+        let view_clr_all = cx.entity().clone();
+        let right_panel = div()
+            .w(px(220.0))
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .id(ElementId::Name(SharedString::from(format!(
-                                "cg-row-{uid_key}"
-                            ))))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(10.0))
-                            .bg(if is_on { pal.accent_soft } else { pal.surface2 })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
-                            })
-                            .on_click(move |_, _, cx| {
-                                let uid = uid_toggle.clone();
-                                view_click.update(cx, |this, cx| {
-                                    if !this.selected.remove(&uid) {
-                                        this.selected.insert(uid);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .child(checkbox_circle(is_on, pal))
-                            .child(av)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(f.name.clone()),
-                            ),
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(format!("{} ({count})", t(lang, "Đã chọn", "Selected"))),
                     )
-                    .into_any_element()
-            })
-            .size_full();
-            div()
-                .id("create-group-friend-list")
-                .h(px(280.0))
-                .w_full()
-                .overflow_hidden()
-                .child(vlist)
-                .into_any_element()
-        };
+                    .when(count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("cg-clear-all")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    view_clr_all.update(cx, |this, cx| {
+                                        this.selected.clear();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(lang, "Xoá hết", "Clear")),
+                        )
+                    }),
+            )
+            .child(picked_col);
 
         let can_submit = count >= 2;
         let dialog = div()
-            .w(px(460.0))
-            .max_w(px(480.0))
+            .w(px(660.0))
+            .max_w(px(680.0))
             .rounded(px(14.0))
             .bg(pal.glass)
             .border_1()
@@ -2573,10 +2823,44 @@ impl Render for CreateGroupModalView {
                     .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(Input::new(&self.name_input).small())
-                    .child(Input::new(&self.search_input).small().cleanable(true))
-                    .child(list),
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(36.0))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Users, 16.0, pal.accent_fg)),
+                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).small())),
+                    )
+                    .child(
+                        div()
+                            .h(px(356.0))
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(Input::new(&self.search_input).small().cleanable(true))
+                                    .child(list),
+                            )
+                            .child(right_panel),
+                    ),
             )
             .child(
                 div()
@@ -2681,8 +2965,7 @@ pub struct InviteMembersModalView {
     store: Entity<AppStore>,
     search_input: Entity<InputState>,
     selected: HashSet<String>,
-    list_state: ListState,
-    last_list_len: usize,
+    last_search_fold: String,
     was_open: bool,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -2701,24 +2984,42 @@ impl InviteMembersModalView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            if !store.read(cx).invite_group_open {
+            let open = store.read(cx).invite_group_open;
+            if !open {
+                let was_open = this.was_open;
                 this.was_open = false;
                 this.selected.clear();
+                this.last_search_fold.clear();
+                if !was_open {
+                    return;
+                }
             }
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&search_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
+            cx.subscribe_in(&search_input, window, |this, inp, _ev: &InputEvent, _w, cx| {
+                let fold = crate::ui::sidebar::fold_vi_search(inp.read(cx).value().trim());
+                this.last_search_fold = fold;
                 cx.notify();
             }),
         );
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let st = inp.read(cx);
+            if st.is_composing() {
+                return;
+            }
+            let fold = crate::ui::sidebar::fold_vi_search(st.value().trim());
+            if fold != this.last_search_fold {
+                this.last_search_fold = fold;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
             search_input,
             selected: HashSet::new(),
-            list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
-            last_list_len: 0,
+            last_search_fold: String::new(),
             was_open: false,
             last_lang: lang,
             _subscriptions: subs,
@@ -2728,7 +3029,7 @@ impl InviteMembersModalView {
 
 impl Render for InviteMembersModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, lang, theme, friends, existing, active_gid) = {
+        let (open, lang, theme, mut friends, friends_loading, existing, active_gid, threads) = {
             let s = self.store.read(cx);
             let existing: HashSet<String> =
                 s.group_info.members.iter().map(|m| m.uid.clone()).collect();
@@ -2737,8 +3038,10 @@ impl Render for InviteMembersModalView {
                 s.lang(),
                 s.shell_settings.theme.clone(),
                 s.friends.clone(),
+                s.friends_loading,
                 existing,
                 s.active.clone().unwrap_or_default(),
+                s.threads.clone(),
             )
         };
 
@@ -2747,13 +3050,22 @@ impl Render for InviteMembersModalView {
             return div().into_any_element();
         }
 
-        if !self.was_open {
+        let freshly_opened = !self.was_open;
+        if freshly_opened {
             self.was_open = true;
             self.selected.clear();
+            self.last_search_fold.clear();
             self.search_input
                 .update(cx, |st, cx| st.set_value("", window, cx));
-            if friends.is_empty() {
-                social_actions::load_contacts_now(self.store.clone(), cx);
+            let search_in = self.search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                search_in.update(cx, |st, cx| st.focus(window, cx));
+            });
+            if friends.is_empty() && !friends_loading {
+                let st_load = self.store.clone();
+                cx.defer(move |cx| {
+                    social_actions::load_contacts_now(st_load, cx);
+                });
             }
         }
 
@@ -2768,108 +3080,320 @@ impl Render for InviteMembersModalView {
             });
         }
 
+        let mut seen_uids: HashSet<String> = friends.iter().map(|f| f.uid.clone()).collect();
+        for th in threads {
+            if !th.group
+                && !th.oa
+                && !th.cloud
+                && !th.hidden
+                && !th.id.trim().is_empty()
+                && seen_uids.insert(th.id.clone())
+            {
+                friends.push(api::FriendItem {
+                    uid: th.id,
+                    name: th.name,
+                    avatar: th.avatar,
+                    online: th.presence == "online",
+                    ..Default::default()
+                });
+            }
+        }
+
         let pal = palette(&theme);
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
-        let rows: Vec<api::FriendItem> = friends
+        let total_friends = friends.len();
+        let selected_friends: Vec<api::FriendItem> = friends
+            .iter()
+            .filter(|f| self.selected.contains(&f.uid))
+            .cloned()
+            .collect();
+        let q_raw = if freshly_opened {
+            String::new()
+        } else {
+            self.search_input.read(cx).value().trim().to_string()
+        };
+        let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
+        let has_letters = q_raw.chars().any(|c| c.is_alphabetic());
+        let q_digits: String = if has_letters {
+            String::new()
+        } else {
+            q_raw.chars().filter(|c| c.is_ascii_digit()).collect()
+        };
+        let mut rows: Vec<api::FriendItem> = friends
             .into_iter()
             .filter(|f| !existing.contains(&f.uid))
-            .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
+            .filter(|f| {
+                if q_fold.is_empty() {
+                    return true;
+                }
+                if crate::ui::sidebar::fold_vi_search(&f.name).contains(&q_fold)
+                    || (!f.zalo_name.is_empty()
+                        && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&q_fold))
+                {
+                    return true;
+                }
+                if !q_digits.is_empty() && !f.phone.trim().is_empty() {
+                    let p_digits: String =
+                        f.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if p_digits.contains(&q_digits) {
+                        return true;
+                    }
+                }
+                false
+            })
             .collect();
+        rows.sort_by_key(|f| crate::ui::sidebar::fold_vi_search(&f.name));
         let count = self.selected.len();
 
         let st_close_bg = self.store.clone();
         let st_close_hdr = self.store.clone();
         let st_close_btn = self.store.clone();
 
+        const MAX_PICKER_ROWS: usize = 400;
         let list: AnyElement = if rows.is_empty() {
-            div()
-                .id("invite-members-friend-list")
-                .h(px(300.0))
-                .py(px(20.0))
-                .text_center()
-                .text_size(px(12.5))
-                .text_color(pal.muted)
-                .child(t(
+            let empty_msg = if total_friends == 0 && friends_loading {
+                t(lang, "Đang tải danh sách bạn bè…", "Loading friends list…")
+            } else if !q_fold.is_empty() {
+                t(
+                    lang,
+                    "Không tìm thấy bạn bè phù hợp",
+                    "No matching friends found",
+                )
+            } else {
+                t(
                     lang,
                     "Không còn bạn bè nào ngoài nhóm",
                     "No other friends outside this group",
-                ))
-                .into_any_element()
-        } else {
-            if self.last_list_len != rows.len() {
-                self.last_list_len = rows.len();
-                self.list_state.reset(rows.len());
-            }
-            let rows_rc = Rc::new(rows);
-            let selected_rc = Rc::new(self.selected.clone());
-            let store_item = self.store.clone();
-            let view_entity = cx.entity().clone();
-            let vlist = list(self.list_state.clone(), move |ix, _window, cx| {
-                let Some(f) = rows_rc.get(ix) else {
-                    return div().into_any_element();
-                };
-                let is_on = selected_rc.contains(&f.uid);
-                let uid_toggle = f.uid.clone();
-                let uid_key = f.uid.clone();
-                let view_click = view_entity.clone();
-                let av = render_avatar(&store_item, &f.avatar, &f.name, 34.0, f.online, pal, cx);
-                div()
-                    .w_full()
-                    .pb(px(4.0))
-                    .child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!(
-                                "inv-row-{uid_key}"
-                            ))))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(10.0))
-                            .bg(if is_on { pal.accent_soft } else { pal.surface2 })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
-                            })
-                            .on_click(move |_, _, cx| {
-                                let uid = uid_toggle.clone();
-                                view_click.update(cx, |this, cx| {
-                                    if !this.selected.remove(&uid) {
-                                        this.selected.insert(uid);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .child(checkbox_circle(is_on, pal))
-                            .child(av)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(f.name.clone()),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .size_full();
+                )
+            };
             div()
                 .id("invite-members-friend-list")
-                .h(px(300.0))
-                .w_full()
-                .overflow_hidden()
-                .child(vlist)
+                .h(px(310.0))
+                .py(px(28.0))
+                .text_center()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .child(empty_msg)
                 .into_any_element()
+        } else {
+            let mut scroll_col = div()
+                .id("invite-members-friend-list")
+                .h(px(310.0))
+                .w_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            let overflow = rows.len() > MAX_PICKER_ROWS;
+            for f in rows.into_iter().take(MAX_PICKER_ROWS) {
+                let is_on = self.selected.contains(&f.uid);
+                let uid_toggle = f.uid.clone();
+                let uid_key = f.uid.clone();
+                let av = render_avatar(&self.store, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                let sub = (!f.zalo_name.trim().is_empty()
+                    && f.zalo_name.trim() != f.name.trim())
+                .then(|| f.zalo_name.clone());
+                scroll_col = scroll_col.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "inv-row-{uid_key}"
+                        ))))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(if is_on { pal.accent_soft } else { pal.surface2 })
+                        .border_1()
+                        .border_color(if is_on { pal.accent } else { pal.border })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.selected.remove(&uid_toggle) {
+                                this.selected.insert(uid_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(checkbox_circle(is_on, pal))
+                        .child(av)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(f.name.clone()),
+                                )
+                                .when_some(sub, |el, zn| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(zn),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            if overflow {
+                scroll_col = scroll_col.child(
+                    div()
+                        .py(px(8.0))
+                        .text_center()
+                        .text_size(px(11.0))
+                        .text_color(pal.faint)
+                        .child(t(
+                            lang,
+                            "Còn nhiều liên hệ khác, hãy gõ tên để thu hẹp.",
+                            "More contacts match, type a name to narrow down.",
+                        )),
+                );
+            }
+            scroll_col.into_any_element()
         };
+
+        let mut picked_col = div()
+            .id("inv-picked-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if selected_friends.is_empty() {
+            picked_col = picked_col.child(
+                div()
+                    .py(px(28.0))
+                    .px(px(10.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Chọn bạn bè cần mời ở cột bên trái",
+                        "Pick friends to invite on the left",
+                    )),
+            );
+        } else {
+            for f in &selected_friends {
+                let uid_rm = f.uid.clone();
+                let view_rm = cx.entity().clone();
+                let av_sm = render_avatar(&self.store, &f.avatar, &f.name, 24.0, false, pal, cx);
+                picked_col = picked_col.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "inv-sel-{}",
+                            f.uid
+                        ))))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(av_sm)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(f.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "inv-sel-rm-{}",
+                                    f.uid
+                                ))))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    let u = uid_rm.clone();
+                                    view_rm.update(cx, |this, cx| {
+                                        this.selected.remove(&u);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Close, 11.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+        let view_clr_inv = cx.entity().clone();
+        let right_panel = div()
+            .w(px(220.0))
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(format!("{} ({count})", t(lang, "Đã chọn", "Selected"))),
+                    )
+                    .when(count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("inv-clear-all")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    view_clr_inv.update(cx, |this, cx| {
+                                        this.selected.clear();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(lang, "Xoá hết", "Clear")),
+                        )
+                    }),
+            )
+            .child(picked_col);
 
         let can_submit = count > 0 && !active_gid.is_empty();
         let dialog = div()
-            .w(px(460.0))
-            .max_w(px(480.0))
+            .w(px(660.0))
+            .max_w(px(680.0))
             .rounded(px(14.0))
             .bg(pal.glass)
             .border_1()
@@ -2891,11 +3415,20 @@ impl Render for InviteMembersModalView {
             .child(
                 div()
                     .p(px(16.0))
+                    .h(px(380.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(Input::new(&self.search_input).small().cleanable(true))
-                    .child(list),
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(Input::new(&self.search_input).small().cleanable(true))
+                            .child(list),
+                    )
+                    .child(right_panel),
             )
             .child(
                 div()

@@ -106,6 +106,28 @@ pub struct PhotoGroupMeta {
     pub total_item_in_group: usize,
 }
 
+/// Metadata chuẩn Zalo PC khi gửi một thư mục nén `.zip` qua `asyncfile/msg` (`fType = 2`,
+/// `fdata = {"type":1,"cntImg":...,"total":...,"ver":2,"suffix":"[ZaloPC_Folder]"}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderSendMeta {
+    pub total_files: usize,
+    pub image_count: usize,
+    /// Thư mục gốc trên máy người gửi (lưu vào `local_files` để bấm mở ngay thư mục gốc).
+    pub source_dir: Option<PathBuf>,
+}
+
+/// Chuỗi JSON `fdata` chuẩn Zalo PC cho tin nhắn thư mục (`fType = 2`).
+pub fn build_folder_fdata(total_files: usize, image_count: usize) -> String {
+    json!({
+        "type": 1,
+        "cntImg": image_count,
+        "total": total_files,
+        "ver": 2,
+        "suffix": "[ZaloPC_Folder]",
+    })
+    .to_string()
+}
+
 /// Kiểm tra đường dẫn tệp có phải ảnh tĩnh gom được vào cụm album (không gồm GIF/video).
 pub fn is_groupable_image_path(path: &str) -> bool {
     let ext = std::path::Path::new(path)
@@ -255,6 +277,34 @@ impl AppCore {
 
     /// File đã tải về máy cho một (title, href) — ưu tiên tra cứu kho riêng tài khoản (`local_files`),
     /// fallback thư mục `downloads/` cũ để tương thích êm với dữ liệu đã tải trước đó.
+    /// Lưu ánh xạ một thư mục đã giải nén trên máy vào `local_files` (`kind = "folder"`).
+    pub fn register_local_folder(
+        &self,
+        thread_id: &str,
+        url: &str,
+        folder_name: &str,
+        local_dir: &Path,
+        size_bytes: u64,
+    ) {
+        let fk = media_file_key(url);
+        if fk.is_empty() || !local_dir.is_dir() {
+            return;
+        }
+        let abs = std::fs::canonicalize(local_dir).unwrap_or_else(|_| local_dir.to_path_buf());
+        let now = now_ms();
+        self.db.upsert_local_file(&crate::db::LocalFileRow {
+            file_key: fk,
+            thread_id: thread_id.trim().to_string(),
+            msg_id: String::new(),
+            kind: "folder".to_string(),
+            file_name: folder_name.to_string(),
+            local_path: abs.to_string_lossy().to_string(),
+            size_bytes,
+            downloaded_at: now,
+            last_accessed_at: now,
+        });
+    }
+
     pub fn saved_file(&self, title: &str, href: &str) -> Option<String> {
         let fk = media_file_key(href);
         if let Some(row) = self.db.lookup_local_file(&fk) {
@@ -790,6 +840,15 @@ impl AppCore {
         if !resp.status().is_success() {
             return Err(format!("tải media: HTTP {}", resp.status()));
         }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Err(reason) = validate_media_content_type(dest_path, &ct) {
+            return Err(reason);
+        }
 
         let tmp = parent.join(format!(".{}.part", nonce()));
         let file = tokio::fs::File::create(&tmp)
@@ -797,13 +856,24 @@ impl AppCore {
             .map_err(|e| e.to_string())?;
         let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
         let mut total: u64 = 0;
+        let mut head_buf: Vec<u8> = Vec::with_capacity(32);
 
         loop {
-            let next_chunk = tokio::time::timeout(Duration::from_secs(60), resp.chunk())
-                .await
-                .map_err(|_| "quá thời gian chờ dữ liệu tải xuống".to_string())?;
+            let next_chunk = match tokio::time::timeout(Duration::from_secs(60), resp.chunk()).await
+            {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err("quá thời gian chờ dữ liệu tải xuống".to_string());
+                }
+            };
             match next_chunk {
                 Ok(Some(chunk)) => {
+                    if head_buf.len() < 32 {
+                        let need = 32 - head_buf.len();
+                        let take = need.min(chunk.len());
+                        head_buf.extend_from_slice(&chunk[..take]);
+                    }
                     if let Err(e) = writer.write_all(&chunk).await {
                         let _ = tokio::fs::remove_file(&tmp).await;
                         return Err(e.to_string());
@@ -822,6 +892,10 @@ impl AppCore {
             return Err(e.to_string());
         }
         drop(writer);
+        if let Err(reason) = validate_downloaded_media_header(dest_path, &head_buf, total) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(reason);
+        }
         if let Err(e) = tokio::fs::rename(&tmp, dest_path).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e.to_string());
@@ -1413,23 +1487,50 @@ impl AppCore {
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
     ) -> Result<Value, String> {
-        let p = std::path::Path::new(path);
-        let plan = plan_upload(p)?;
+        self.send_file_internal(thread_id, path, caption, photo_group, None)
+            .await
+    }
+
+    /// Gửi thư mục đã nén `.zip` với đúng metadata thư mục Zalo PC (`fType = 2`, `fdata`).
+    pub async fn send_folder(
+        &self,
+        thread_id: &str,
+        zip_path: &str,
+        folder: &FolderSendMeta,
+    ) -> Result<Value, String> {
+        self.send_file_internal(thread_id, zip_path, "", None, Some(folder))
+            .await
+    }
+
+    async fn send_file_internal(
+        &self,
+        thread_id: &str,
+        path: &str,
+        caption: &str,
+        photo_group: Option<&PhotoGroupMeta>,
+        folder: Option<&FolderSendMeta>,
+    ) -> Result<Value, String> {
+        let p = std::path::PathBuf::from(path);
+        let p_plan = p.clone();
+        let plan = tokio::task::spawn_blocking(move || plan_upload(&p_plan))
+            .await
+            .map_err(|e| format!("lập kế hoạch gửi tệp: {e}"))??;
         if plan.kind == UploadKind::Voice {
             return Err("file âm thanh: dùng send_voice".into());
         }
         let parts = self.session_parts()?;
         let guard = self.session_guard_for_uid(parts.uid.clone());
-        let up = self.upload_chunks(thread_id, p, &plan, &parts).await?;
+        let up = self.upload_chunks(thread_id, &p, &plan, &parts).await?;
         self.send_uploaded_message(
             thread_id,
-            p,
+            &p,
             &plan,
             &up,
             &parts,
             &guard,
             caption,
             photo_group,
+            folder,
         )
         .await
     }
@@ -1442,7 +1543,10 @@ impl AppCore {
         plan: &UploadPlan,
         parts: &crate::core::SessionParts,
     ) -> Result<Value, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("không đọc được file: {e}"))?;
+        use tokio::io::AsyncReadExt as _;
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| format!("không đọc được file: {e}"))?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1460,12 +1564,35 @@ impl AppCore {
         let type_param = if is_group { "11" } else { "2" };
         let upload_id = upload_id(thread_id);
         let client_id = now_ms();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let ua = parts
+            .ctx
+            .user_agent
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(zalo_core::context::DEFAULT_USER_AGENT);
+        let client = self.upload_http_client()?;
         let mut last = json!({});
-        for (i, chunk) in bytes.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
+        let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
+        let mut chunk_idx = 0usize;
+        loop {
+            // Đọc luồng từng khối 2 MB thay vì nạp cả tệp 1 GB vào RAM
+            let mut filled = 0usize;
+            while filled < UPLOAD_CHUNK_BYTES {
+                let n = file
+                    .read(&mut buf[filled..])
+                    .await
+                    .map_err(|e| format!("không đọc được file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let chunk = &buf[..filled];
+            let i = chunk_idx;
+            chunk_idx += 1;
             let mut params = json!({
                 "totalChunk": plan.chunks,
                 "fileName": file_name,
@@ -1494,25 +1621,57 @@ impl AppCore {
             );
             let boundary = format!("----ZaloLiteBoundary{}", nonce());
             let body = multipart_chunk(&boundary, "chunkContent", &file_name, chunk);
-            let resp = client
-                .post(&url)
-                .header("origin", "https://chat.zalo.me")
-                .header("referer", "https://chat.zalo.me/")
-                .header("cookie", &parts.cookies)
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| format!("upload chunk: {e}"))?;
+            let mut resp_opt = None;
+            let mut last_err: Option<String> = None;
+            for attempt in 0..3u32 {
+                match client
+                    .post(&url)
+                    .header("user-agent", ua)
+                    .header("origin", "https://chat.zalo.me")
+                    .header("referer", "https://chat.zalo.me/")
+                    .header("cookie", &parts.cookies)
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(body.clone())
+                    .send()
+                    .await
+                {
+                    Ok(r) => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("upload chunk: {}", e.without_url()));
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1)))
+                                .await;
+                        }
+                    }
+                }
+            }
+            let resp = resp_opt.ok_or_else(|| {
+                last_err.unwrap_or_else(|| "upload chunk: lỗi kết nối".to_string())
+            })?;
+            if !resp.status().is_success() {
+                return Err(format!("upload chunk HTTP {}", resp.status()));
+            }
             let v: Value = resp
                 .json()
                 .await
-                .map_err(|e| format!("upload chunk json: {e}"))?;
+                .map_err(|e| format!("upload chunk json: {}", e.without_url()))?;
             let decoded = zalo_core::api::pc_decode_envelope(&parts.secret, &v)
                 .map_err(|e| e.to_string())?;
+            if let Some(ec) = decoded.get("error_code").and_then(|x| x.as_i64()) {
+                if ec != 0 {
+                    let msg = decoded
+                        .get("error_message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("upload bị từ chối");
+                    return Err(format!("upload chunk lỗi ({ec}): {msg}"));
+                }
+            }
             // Envelope giải ra còn bọc `data`; lấy phần trong cho đồng nhất.
             last = decoded
                 .get("data")
@@ -1542,6 +1701,7 @@ impl AppCore {
         guard: &crate::core::SessionGuard,
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
+        folder: Option<&FolderSendMeta>,
     ) -> Result<Value, String> {
         let is_group = self.is_group(thread_id);
         let base = if is_group { "/api/group" } else { "/api/message" };
@@ -1597,6 +1757,15 @@ impl AppCore {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                if let Some(ec) = resp.get("error_code").and_then(|x| x.as_i64()) {
+                    if ec != 0 {
+                        let msg = resp
+                            .get("error_message")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("gửi ảnh thất bại");
+                        return Err(format!("gửi ảnh lỗi ({ec}): {msg}"));
+                    }
+                }
                 let cli = p
                     .get("clientId")
                     .and_then(|x| x.as_str())
@@ -1648,28 +1817,56 @@ impl AppCore {
                     .to_ascii_lowercase();
                 let file_id = up
                     .get("fileId")
-                    .map(|x| match x {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
+                    .and_then(|x| match x {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        }
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
                     })
                     .unwrap_or_default();
                 // fileUrl chỉ có trong WS `file_done` (cmd 601) sau khi upload xong.
-                let file_url = match up.get("fileUrl").and_then(|x| x.as_str()) {
-                    Some(u) => Some(u.to_string()),
-                    None => self.wait_file_done(&file_id).await,
+                let file_url = match up
+                    .get("fileUrl")
+                    .or_else(|| up.get("url"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(u) => u.to_string(),
+                    None => {
+                        if file_id.is_empty() {
+                            return Err("máy chủ không trả fileId hợp lệ sau khi tải lên".into());
+                        }
+                        self.wait_file_done(&file_id).await.ok_or_else(|| {
+                            "hết thời gian chờ xác nhận tệp từ máy chủ Zalo (file_done)".to_string()
+                        })?
+                    }
+                };
+                let (f_type, file_count, fdata) = if let Some(fm) = folder {
+                    (
+                        2i64,
+                        fm.total_files,
+                        build_folder_fdata(fm.total_files, fm.image_count),
+                    )
+                } else {
+                    (1i64, 0usize, "{}".to_string())
                 };
                 let mut p = json!({
                     "fileId": up.get("fileId").cloned().unwrap_or(Value::Null),
                     "checksum": plan.md5,
                     "checksumSha": "",
                     "extention": ext,
+                    "fileExt": ext,
                     "totalSize": plan.size,
+                    "fileSize": plan.size.to_string(),
                     "fileName": file_name,
                     "clientId": up.get("clientFileId").cloned().unwrap_or(json!(now_ms())),
-                    "fType": 1,
-                    "fileCount": 0,
-                    "fdata": "{}",
-                    "fileUrl": file_url.clone().map(Value::String).unwrap_or(Value::Null),
+                    "fType": f_type,
+                    "fileCount": file_count,
+                    "fdata": fdata,
+                    "fileUrl": file_url,
                     "zsource": -1,
                     "ttl": 0,
                 });
@@ -1689,6 +1886,15 @@ impl AppCore {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                if let Some(ec) = resp.get("error_code").and_then(|x| x.as_i64()) {
+                    if ec != 0 {
+                        let msg = resp
+                            .get("error_message")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("gửi tệp thất bại");
+                        return Err(format!("gửi tệp lỗi ({ec}): {msg}"));
+                    }
+                }
                 let cli = p
                     .get("clientId")
                     .map(|x| match x {
@@ -1697,19 +1903,22 @@ impl AppCore {
                     })
                     .unwrap_or_default();
                 if self.check_session_guard(guard) {
-                    if let Some(ref url_str) = file_url {
-                        self.link_sent_local_file(
-                            thread_id,
-                            source_path,
-                            &file_name,
-                            plan.size,
-                            &ext,
-                            plan.kind,
-                            url_str,
-                            &cli,
-                            &resp,
-                        );
-                    }
+                    let (link_path, is_folder_link) = match folder.and_then(|f| f.source_dir.as_deref()) {
+                        Some(dir) if dir.is_dir() => (dir, true),
+                        _ => (source_path, false),
+                    };
+                    self.link_sent_local_file(
+                        thread_id,
+                        link_path,
+                        &file_name,
+                        plan.size,
+                        &ext,
+                        plan.kind,
+                        is_folder_link,
+                        &file_url,
+                        &cli,
+                        &resp,
+                    );
                     self.cache_sent_media(
                         thread_id,
                         if plan.kind == UploadKind::Video {
@@ -1742,6 +1951,7 @@ impl AppCore {
         file_size: u64,
         ext: &str,
         upload_kind: UploadKind,
+        is_folder_link: bool,
         file_url: &str,
         cli_msg_id: &str,
         resp: &Value,
@@ -1752,7 +1962,12 @@ impl AppCore {
             }
         }
         let fk = media_file_key(file_url);
-        if fk.is_empty() || !source_path.is_file() {
+        let valid_src = if is_folder_link {
+            source_path.is_dir()
+        } else {
+            source_path.is_file()
+        };
+        if fk.is_empty() || !valid_src {
             return;
         }
         let msg_id = extract_sent_msg_id(resp);
@@ -1762,7 +1977,9 @@ impl AppCore {
             cli_msg_id.trim().to_string()
         };
         let abs_src = std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
-        let resolved_kind = if upload_kind == UploadKind::Video {
+        let resolved_kind = if is_folder_link {
+            "folder"
+        } else if upload_kind == UploadKind::Video {
             "video"
         } else if !ext.is_empty() {
             infer_media_kind(&format!("x.{ext}"), file_url)
@@ -1891,8 +2108,16 @@ impl AppCore {
         if file_id.is_empty() {
             return None;
         }
+        const EARLY_TTL: Duration = Duration::from_secs(120);
         let (tx, rx) = tokio::sync::oneshot::channel();
         if let Ok(mut map) = crate::core::AppCore::lock(&self.upload_waiters) {
+            if let Ok(mut early) = crate::core::AppCore::lock(&self.upload_early_done) {
+                let now = std::time::Instant::now();
+                early.retain(|_, (_, at)| now.saturating_duration_since(*at) < EARLY_TTL);
+                if let Some((url, _)) = early.remove(file_id) {
+                    return Some(url);
+                }
+            }
             map.insert(file_id.to_string(), tx);
         } else {
             return None;
@@ -3785,6 +4010,44 @@ mod tests {
                 .contains_key("fid_cancel"),
             "waiter phải bị xoá khi future bị drop/huỷ"
         );
+
+        // 3) Sự kiện `file_done` đến TRƯỚC khi `wait_file_done` đăng ký (tệp rất nhẹ)
+        //    phải được trả ngay từ `upload_early_done` mà không bị treo chờ timeout.
+        core.resolve_upload_file_done("fid_early", "https://f48.zdn.vn/fast.txt".into());
+        let started = std::time::Instant::now();
+        let early_res = core
+            .wait_file_done_with_timeout("fid_early", Duration::from_secs(5))
+            .await;
+        assert_eq!(early_res.as_deref(), Some("https://f48.zdn.vn/fast.txt"));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "early file_done phải trả tức thì, không chờ timeout"
+        );
+        assert!(
+            !AppCore::lock(&core.upload_early_done)
+                .unwrap()
+                .contains_key("fid_early"),
+            "early entry phải bị tiêu thụ sau khi đọc"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_fdata_and_register_local_folder_roundtrip() {
+        let parsed: Value = serde_json::from_str(&build_folder_fdata(17, 2)).unwrap();
+        assert_eq!(parsed["type"], 1);
+        assert_eq!(parsed["cntImg"], 2);
+        assert_eq!(parsed["total"], 17);
+        assert_eq!(parsed["ver"], 2);
+        assert_eq!(parsed["suffix"], "[ZaloPC_Folder]");
+
+        let (core, dir) = test_core("folder-local");
+        let sent_dir = dir.join("my_project");
+        std::fs::create_dir_all(&sent_dir).unwrap();
+        let url = "https://file-stal-21.dlfl.vn/no/abc/plan.zip";
+        core.register_local_folder("t1", url, "my_project", &sent_dir, 4096);
+        let found = core.saved_file("my_project.zip", url).expect("folder saved");
+        assert!(Path::new(&found).is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3866,6 +4129,7 @@ mod tests {
             18,
             "pdf",
             UploadKind::File,
+            false,
             cdn_url,
             "1700000123",
             &resp,
@@ -4017,6 +4281,103 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn media_download_validators_reject_html_json_and_truncated_videos() {
+        let mp4 = Path::new("/tmp/clip.mp4");
+        assert!(validate_media_content_type(mp4, "video/mp4").is_ok());
+        assert!(validate_media_content_type(mp4, "application/octet-stream").is_ok());
+        assert!(validate_media_content_type(mp4, "text/html; charset=utf-8").is_err());
+        assert!(validate_media_content_type(mp4, "text/plain; charset=utf-8").is_err());
+        assert!(validate_media_content_type(mp4, "application/json").is_err());
+        assert!(validate_downloaded_media_header(mp4, b"<html>403</html>", 16).is_err());
+        assert!(validate_downloaded_media_header(mp4, b"\xEF\xBB\xBF<!DOCTYPE html>", 120).is_err());
+        assert!(validate_downloaded_media_header(mp4, b"{ \"error\": -1 }", 120).is_err());
+        assert!(validate_downloaded_media_header(mp4, b"{\"error\":-1}", 120).is_err());
+        assert!(validate_downloaded_media_header(Path::new("/tmp/a.jpg"), b"", 0).is_err());
+        assert!(validate_downloaded_media_header(mp4, b"\x00\x00\x00\x18ftypisom", 2048).is_ok());
+        // Tệp văn bản/JSON thông thường vẫn được tải hợp lệ
+        let json_doc = Path::new("/tmp/config.json");
+        assert!(validate_media_content_type(json_doc, "application/json").is_ok());
+        assert!(validate_downloaded_media_header(json_doc, b"{\"ok\":true}", 11).is_ok());
+    }
+}
+
+fn is_strict_media_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "jpg" | "jpeg" | "png" | "webp" | "gif"
+            | "m4a" | "mp3" | "aac" | "ogg"
+    )
+}
+
+fn is_video_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi")
+}
+
+/// Kiểm tra header `Content-Type` khi tải media để tránh lưu trang lỗi HTML/JSON (HTTP 200) thành tệp `.mp4`/ảnh hỏng (#37).
+fn validate_media_content_type(dest_path: &Path, content_type: &str) -> Result<(), String> {
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_strict_media_ext(&ext) {
+        return Ok(());
+    }
+    let ct = content_type.trim();
+    if ct.starts_with("text/html")
+        || ct.starts_with("text/plain")
+        || ct.starts_with("application/json")
+        || ct.starts_with("application/xml")
+        || ct.starts_with("text/xml")
+    {
+        return Err(format!(
+            "CDN trả về nội dung lỗi ({ct}) thay vì tệp media — liên kết có thể đã hết hạn"
+        ));
+    }
+    Ok(())
+}
+
+/// Kiểm tra các byte đầu tiên sau khi tải tệp media để không ghi đè cache/file đích bằng payload HTML/JSON hoặc video rỗng (#37).
+fn validate_downloaded_media_header(
+    dest_path: &Path,
+    head: &[u8],
+    total_bytes: u64,
+) -> Result<(), String> {
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_strict_media_ext(&ext) {
+        return Ok(());
+    }
+    if total_bytes == 0 {
+        return Err("tệp media tải về bị rỗng (0 byte)".into());
+    }
+    let body = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let trimmed = body
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(24)
+        .collect::<Vec<u8>>();
+    let lower = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    let looks_json_obj = lower
+        .strip_prefix('{')
+        .is_some_and(|rest| rest.trim_start().starts_with('"'));
+    if lower.starts_with("<!doctype")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || looks_json_obj
+    {
+        return Err("tệp tải về là phản hồi lỗi từ CDN thay vì dữ liệu media hợp lệ".into());
+    }
+    if is_video_ext(&ext) && total_bytes < 64 {
+        return Err("tệp video tải về bị cắt cụt không hợp lệ".into());
+    }
+    Ok(())
 }
 
 /// Trả đuôi ảnh chuẩn (`png`, `jpg`, `webp`, `gif`, `bmp`) nếu `src` là `data:image/<mime>;base64,...`.

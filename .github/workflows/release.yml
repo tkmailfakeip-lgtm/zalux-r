@@ -34,6 +34,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.draft_release_tag }}
+  cancel-in-progress: true
+
 env:
   ZALUX_UPDATER_PUBKEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
 
@@ -253,6 +257,7 @@ jobs:
         run: cargo build --release --target aarch64-apple-darwin --bin zalux-r
       - name: Assemble self-contained Zalux.app, .app.tar.gz and .dmg
         run: |
+          set -eo pipefail
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           mkdir -p dist/Zalux.app/Contents/{MacOS,Resources,Frameworks}
           BIN="dist/Zalux.app/Contents/MacOS/zalux-r"
@@ -280,6 +285,31 @@ jobs:
             install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
           fi
 
+          # Bundle pinned static FFmpeg 9.1 + ffprobe inside Zalux.app/Contents/MacOS/bin/ with SHA-256 verification (#35, #37)
+          mkdir -p dist/Zalux.app/Contents/MacOS/bin
+          FFMPEG_BASE_ARM64="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
+          for pair in \
+            "ffmpeg:1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1" \
+            "ffprobe:6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd"; do
+            tool="${pair%%:*}"
+            expected_sha="${pair##*:}"
+            zip_out="$RUNNER_TEMP/${tool}-macos-arm64.zip"
+            curl -fsSL --retry 3 "${FFMPEG_BASE_ARM64}/${tool}.zip" -o "$zip_out"
+            actual_sha=$(shasum -a 256 "$zip_out" | awk '{print $1}')
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "SHA-256 mismatch for ${tool} (arm64): expected=${expected_sha} actual=${actual_sha}" >&2
+              exit 1
+            fi
+            unzip -o "$zip_out" "$tool" -d dist/Zalux.app/Contents/MacOS/bin
+            chmod 755 "dist/Zalux.app/Contents/MacOS/bin/$tool"
+            "dist/Zalux.app/Contents/MacOS/bin/$tool" -version | head -n 1
+          done
+          cat > dist/Zalux.app/Contents/Resources/FFMPEG-LICENSE.txt <<'FFLIC'
+          This bundle includes static FFmpeg 9.1 (ffmpeg, ffprobe) builds from
+          https://ffmpeg.martin-riedl.de/ licensed under GPLv3 (see LICENSE in repository).
+          Source code: https://ffmpeg.org/download.html
+          FFLIC
+
           cat > dist/Zalux.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -299,8 +329,15 @@ jobs:
           </plist>
           EOF
 
-          # Mandatory on Apple Silicon after install_name_tool edits
-          codesign --force --deep --sign - dist/Zalux.app
+          # Sign inside-out (mandatory on Apple Silicon after install_name_tool edits; avoids deprecated --deep)
+          for fw in dist/Zalux.app/Contents/Frameworks/*.dylib; do
+            [ -f "$fw" ] && codesign --force --sign - "$fw"
+          done
+          for helper in dist/Zalux.app/Contents/MacOS/bin/*; do
+            [ -f "$helper" ] && codesign --force --sign - "$helper"
+          done
+          codesign --force --sign - "$BIN"
+          codesign --force --sign - dist/Zalux.app
 
           tar -czf "dist/Zalux-macos-arm64.app.tar.gz" -C dist Zalux.app
           mkdir -p dist/dmg-root
@@ -351,6 +388,7 @@ jobs:
         run: cargo build --release --target x86_64-apple-darwin --bin zalux-r
       - name: Assemble self-contained Zalux.app, .app.tar.gz and .dmg
         run: |
+          set -eo pipefail
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           mkdir -p dist/Zalux.app/Contents/{MacOS,Resources,Frameworks}
           BIN="dist/Zalux.app/Contents/MacOS/zalux-r"
@@ -376,6 +414,31 @@ jobs:
             install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
           fi
 
+          # Bundle pinned static FFmpeg 9.1 + ffprobe inside Zalux.app/Contents/MacOS/bin/ with SHA-256 verification (#35, #37)
+          mkdir -p dist/Zalux.app/Contents/MacOS/bin
+          FFMPEG_BASE_X64="https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1"
+          for pair in \
+            "ffmpeg:35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e" \
+            "ffprobe:41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad"; do
+            tool="${pair%%:*}"
+            expected_sha="${pair##*:}"
+            zip_out="$RUNNER_TEMP/${tool}-macos-x64.zip"
+            curl -fsSL --retry 3 "${FFMPEG_BASE_X64}/${tool}.zip" -o "$zip_out"
+            actual_sha=$(shasum -a 256 "$zip_out" | awk '{print $1}')
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "SHA-256 mismatch for ${tool} (x64): expected=${expected_sha} actual=${actual_sha}" >&2
+              exit 1
+            fi
+            unzip -o "$zip_out" "$tool" -d dist/Zalux.app/Contents/MacOS/bin
+            chmod 755 "dist/Zalux.app/Contents/MacOS/bin/$tool"
+            "dist/Zalux.app/Contents/MacOS/bin/$tool" -version | head -n 1
+          done
+          cat > dist/Zalux.app/Contents/Resources/FFMPEG-LICENSE.txt <<'FFLIC'
+          This bundle includes static FFmpeg 9.1 (ffmpeg, ffprobe) builds from
+          https://ffmpeg.martin-riedl.de/ licensed under GPLv3 (see LICENSE in repository).
+          Source code: https://ffmpeg.org/download.html
+          FFLIC
+
           cat > dist/Zalux.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -395,7 +458,15 @@ jobs:
           </plist>
           EOF
 
-          codesign --force --deep --sign - dist/Zalux.app
+          # Sign inside-out (avoids deprecated --deep)
+          for fw in dist/Zalux.app/Contents/Frameworks/*.dylib; do
+            [ -f "$fw" ] && codesign --force --sign - "$fw"
+          done
+          for helper in dist/Zalux.app/Contents/MacOS/bin/*; do
+            [ -f "$helper" ] && codesign --force --sign - "$helper"
+          done
+          codesign --force --sign - "$BIN"
+          codesign --force --sign - dist/Zalux.app
 
           tar -czf "dist/Zalux-macos-x64.app.tar.gz" -C dist Zalux.app
           mkdir -p dist/dmg-root

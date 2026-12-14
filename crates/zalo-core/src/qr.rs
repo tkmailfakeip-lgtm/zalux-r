@@ -38,18 +38,32 @@ fn millis() -> i64 {
         .unwrap_or(0)
 }
 
+fn sanitize_hostname(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "Zalux".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn hostname() -> String {
     if let Ok(s) = std::fs::read_to_string("/etc/hostname") {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return sanitize_hostname(trimmed);
         }
     }
     for key in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(v) = std::env::var(key) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                return sanitize_hostname(trimmed);
             }
         }
     }
@@ -183,6 +197,8 @@ fn find_code(v: &serde_json::Value) -> Option<String> {
 
 /// Step 1: request a QR. Returns QR image (base64 PNG) + poll code.
 pub async fn request_qr(client: &reqwest::Client, ctx: &mut Context) -> Result<QrBegin> {
+    // Xoá sạch cookie jar của phiên QR/đăng nhập cũ để `has_session_cookie()` không bị dương tính giả.
+    crate::webqr::clear_cookies();
     let imei = ctx.imei.clone().ok_or_else(|| ZaloApiError::MissingParam("imei".into()))?;
     let ts_ms = millis();
     let payload = pc_login_payload(ctx, ts_ms / 1000);
@@ -245,9 +261,11 @@ pub enum QrStatus {
 
 /// Phân loại phản hồi từ `chk_wait_scan`:
 /// - Trên iPhone (iOS Zalo), ngay khi vừa quét mã (CHƯA bấm xác nhận "Đăng nhập"), `chk_wait_scan`
-///   có thể trả đồng thời `avatar`, `display_name` VÀ `uid`, nhưng server CHƯA cấp cookie phiên `zpw_sek`!
-/// - Do đó khi có `avatar`/`display_name` HOẶC chưa có cookie `zpw_sek`, BẮT BUỘC trả `QrStatus::Scanned`
-///   để vòng poll gọi tiếp `chk_wait_cfirm` (`poll_confirm`) lấy cookie `zpw_sek` hợp lệ (tránh lỗi 102).
+///   có thể trả đồng thời `avatar`, `display_name` VÀ `uid`, nhưng server CHƯA cấp cookie phiên `zpw_sek`.
+/// - Nếu đã có ĐỒNG THỜI `uid` hợp lệ VÀ cookie phiên `zpw_sek` (người dùng quét & bấm Xác nhận nhanh
+///   trong cùng một cửa sổ poll), xác nhận ngay để tránh gọi lại `chk_wait_cfirm` đã bị tiêu thụ.
+/// - Ngược lại, khi mới có `avatar`/`display_name` hoặc chưa có `zpw_sek`, trả `QrStatus::Scanned`
+///   để vòng poll tiếp tục gọi `chk_wait_cfirm` (`poll_confirm`).
 fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
     let data = &resp["data"];
     let avatar = data
@@ -260,15 +278,33 @@ fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) ->
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
+    let has_uid = json_uid_string(data.get("uid")).is_some();
+    if has_uid && has_session_cookie {
+        return QrStatus::Confirmed(data.clone());
+    }
     let has_profile_preview = !avatar.is_empty() || !name.is_empty();
-    if has_profile_preview {
+    if has_profile_preview || has_uid {
         return QrStatus::Scanned { avatar, name };
     }
-    if json_uid_string(data.get("uid")).is_some() {
-        if has_session_cookie {
-            return QrStatus::Confirmed(data.clone());
-        }
-        return QrStatus::Scanned { avatar, name };
+    if let Some(nq) = extract_fresh_qr(resp) {
+        return nq;
+    }
+    expired_or(resp)
+}
+
+/// Phân loại phản hồi từ `chk_wait_cfirm`:
+/// - Chỉ xác nhận khi đã có cookie phiên `zpw_sek` (kèm `uid`, hoặc `error_code == 0` với object `data`).
+/// - Nếu `uid` xuất hiện nhưng chưa có `zpw_sek`, giữ `QrStatus::Waiting` để tiếp tục poll thay vì gọi
+///   `complete_login` sớm gây lỗi 102.
+fn classify_confirm_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    let data = &resp["data"];
+    let has_uid = json_uid_string(data.get("uid")).is_some();
+    let ok_ec = resp.get("error_code").and_then(|c| c.as_i64()) == Some(0);
+    if has_session_cookie && (has_uid || (ok_ec && data.is_object())) {
+        return QrStatus::Confirmed(data.clone());
+    }
+    if has_uid && !has_session_cookie {
+        return QrStatus::Waiting;
     }
     if let Some(nq) = extract_fresh_qr(resp) {
         return nq;
@@ -286,18 +322,14 @@ pub async fn poll_scan(client: &reqwest::Client, scan_url: &str) -> Result<QrSta
     ))
 }
 
-/// Step 2b: poll the `chk_wait_cfirm` URL. Confirmed when `data.uid` appears.
+/// Step 2b: poll the `chk_wait_cfirm` URL. Confirmed when `zpw_sek` session cookie arrives.
 pub async fn poll_confirm(client: &reqwest::Client, confirm_url: &str) -> Result<QrStatus> {
     let resp = fetch_json_tolerant(client, confirm_url).await?;
     let Some(resp) = resp else { return Ok(QrStatus::Waiting) };
-    let data = &resp["data"];
-    if json_uid_string(data.get("uid")).is_some() {
-        return Ok(QrStatus::Confirmed(data.clone()));
-    }
-    if let Some(nq) = extract_fresh_qr(&resp) {
-        return Ok(nq);
-    }
-    Ok(expired_or(&resp))
+    Ok(classify_confirm_response(
+        &resp,
+        crate::webqr::has_session_cookie(),
+    ))
 }
 
 /// Server đôi khi trả QR mới ngay trong poll ("Vui lòng thử lại QR mới").
@@ -498,10 +530,13 @@ async fn fetch_json_tolerant(
     // Long-poll + cookie bắc cầu: cookie do reqqr cấp trên wpa.chat.zalo.me
     // phải gửi tường minh sang qr.id.zalo.me, nếu không server coi QR vô hiệu.
     let cookies = crate::webqr::cookie_header();
-    let http = client
+    let mut req = client
         .get(url)
-        .timeout(std::time::Duration::from_secs(60))
-        .header("cookie", cookies)
+        .timeout(std::time::Duration::from_secs(60));
+    if !cookies.is_empty() {
+        req = req.header("cookie", cookies);
+    }
+    let http = req
         .send()
         .await
         .map_err(|e| {
@@ -810,9 +845,10 @@ mod tests {
             classify_scan_response(&ios_scan, false),
             QrStatus::Scanned { .. }
         ));
+        // Khi vừa quét vừa bấm Xác nhận nhanh và server đã cấp `zpw_sek` + `uid`, xác nhận ngay.
         assert!(matches!(
             classify_scan_response(&ios_scan, true),
-            QrStatus::Scanned { .. }
+            QrStatus::Confirmed(_)
         ));
 
         // Ngay cả khi không có avatar/name nhưng chưa có cookie `zpw_sek`, vẫn bắt buộc đi qua `poll_confirm`.
@@ -826,5 +862,27 @@ mod tests {
             classify_scan_response(&uid_without_cookie, true),
             QrStatus::Confirmed(_)
         ));
+
+        // `poll_confirm` phải đợi cookie `zpw_sek` nếu `uid` về trước cookie, và chấp nhận `error_code==0` + `zpw_sek`.
+        assert!(matches!(
+            classify_confirm_response(&uid_without_cookie, false),
+            QrStatus::Waiting
+        ));
+        assert!(matches!(
+            classify_confirm_response(&uid_without_cookie, true),
+            QrStatus::Confirmed(_)
+        ));
+        let cookie_without_uid = json!({"error_code": 0, "data": {"dkey": "tok"}});
+        assert!(matches!(
+            classify_confirm_response(&cookie_without_uid, true),
+            QrStatus::Confirmed(_)
+        ));
+    }
+
+    #[test]
+    fn sanitize_hostname_strips_non_ascii_and_spaces() {
+        assert_eq!(sanitize_hostname("Máy Tính Của Tuấn"), "MyTnhCaTun");
+        assert_eq!(sanitize_hostname("   "), "Zalux");
+        assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
     }
 }

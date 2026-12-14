@@ -17,5 +17,6 @@ description: Security, at-rest encryption, auto-updater integrity, GPL-3.0-only 
 ## 3. Licensing, Trademark & Anti-Abuse
 - All workspace crates are licensed under **`GPL-3.0-only`** (`LICENSE`). Preserve GPL-3.0 headers/metadata across all crates.
 - Respect `TRADEMARK.md`: "Zalux" and official icons are protected project marks; public forks with behavioral modifications must rebrand.
+- **Tôn trọng quyền riêng tư & Giới hạn nền tảng:** Không triển khai hoặc tiếp nhận tính năng vượt thiết lập riêng tư của người dùng khác (tìm kiếm/khai thác tài khoản đã ẩn thông tin, gửi tin nhắn/lời mời kết bạn với người đã chặn tin nhắn hoặc chặn kết bạn, trích xuất dữ liệu không được cấp quyền) hay vượt qua cơ chế bảo vệ và rate-limit từ nền tảng.
 - **Anti-Abuse:** Reject features or patches intended for bulk messaging, spam automation, or multi-account farming.
 - **Independent disclaimer:** Always preserve clear disclosure that Zalux is an independent community project not affiliated with VNG / Zalo.

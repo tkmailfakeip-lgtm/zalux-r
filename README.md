@@ -92,7 +92,8 @@ Khi push tag `v*` (ví dụ `v1.0.0`), workflow [.github/workflows/release.yml](
 
 - **Mã nguồn mở:** Phát hành theo giấy phép **GNU GPL v3.0 (`GPL-3.0-only`)** — xem [LICENSE](LICENSE). Bạn có thể tự do xem mã nguồn, tự biên dịch, kiểm chứng bảo mật và đóng góp; mọi bản phân phối lại có sửa đổi đều phải giữ mở mã nguồn theo cùng giấy phép.
 - **Nhãn hiệu:** Tên gọi **"Zalux"** và biểu trưng chính thức được bảo vệ theo [TRADEMARK.md](TRADEMARK.md). Các bản fork công khai có thay đổi hành vi cần đổi tên và icon riêng để tránh gây nhầm lẫn.
-- **Đóng góp & Bảo mật:** Xem [CONTRIBUTING.md](CONTRIBUTING.md) và [SECURITY.md](SECURITY.md). Dự án phục vụ nhu cầu nhắn tin cá nhân hằng ngày, không tiếp nhận tính năng spam hay tự động hóa nuôi tài khoản.
+- **Đóng góp & Bảo mật:** Xem [CONTRIBUTING.md](CONTRIBUTING.md) và [SECURITY.md](SECURITY.md).
+- **Quy chuẩn quyền riêng tư & giới hạn nền tảng:** Zalux chỉ hỗ trợ quản lý dữ liệu hợp lệ của chính tài khoản đang đăng nhập. Dự án **không tiếp nhận** mọi yêu cầu vượt quyền riêng tư của người dùng khác (tìm tài khoản đã ẩn thông tin, nhắn tin/kết bạn vượt thiết lập chặn) hoặc vượt giới hạn máy chủ, spam và tự động hóa nuôi tài khoản.
 
 ## Miễn trừ trách nhiệm & Lưu ý pháp lý
 

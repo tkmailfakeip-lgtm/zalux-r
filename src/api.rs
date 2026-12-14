@@ -77,6 +77,8 @@ pub fn session_cookie_header() -> String {
 pub struct Thread {
     pub id: String,
     pub name: String,
+    /// Biệt danh (tên gợi nhớ) do người dùng đặt riêng cho liên hệ này (`alias/list/v2`).
+    pub alias: String,
     pub last: String,
     pub avatar: String,
     pub group: bool,
@@ -99,6 +101,8 @@ pub struct Thread {
     pub archived: bool,
     /// Tin cuối là do mình gửi (`"Bạn: ..."`).
     pub last_mine: bool,
+    /// Hội thoại đã từng có ít nhất 1 tin nhắn do mình gửi (tự thoát khỏi mục "Người lạ").
+    pub has_my_msg: bool,
     /// Tên người gửi tin cuối (nhóm: `"{Tên}: ..."`).
     pub last_sender: String,
     /// Các ID thẻ phân loại (`convlabel/get`) gắn cho hội thoại này.
@@ -254,6 +258,7 @@ impl GroupSettings {
 pub struct GroupInfo {
     pub id: String,
     pub name: String,
+    pub desc: String,
     pub avatar: String,
     pub total: i64,
     pub creator_id: String,
@@ -276,6 +281,10 @@ pub struct Attachment {
     pub title: String,
     pub size: i64,
     pub detail: String,
+    /// Tin nhắn thư mục chuẩn Zalo PC (`share.file` có `fType == 2` hoặc `fdata.suffix == "[ZaloPC_Folder]"`).
+    pub is_folder: bool,
+    /// Tổng số tệp bên trong thư mục (từ `fdata.total` / `fileCount`).
+    pub file_count: usize,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -782,6 +791,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
         .map(|r| r.id.clone())
         .collect();
     let (previews, sender_meta) = core().db.latest_preview_and_sender_batch(&ids, &names);
+    let my_msg_threads = core().db.threads_with_my_messages();
     if let Some(cloud_id) = convs
         .iter()
         .find(|r| r.conv_type == "cloud" && !r.id.trim().is_empty())
@@ -805,8 +815,8 @@ pub fn threads_local_instant() -> Vec<Thread> {
             } else {
                 None
             };
-            let name = if let Some(al) = alias {
-                al
+            let name = if let Some(ref al) = alias {
+                al.clone()
             } else if !r.name.trim().is_empty() {
                 r.name.clone()
             } else if let Some(n) = names.get(&r.id).filter(|s| !s.trim().is_empty()) {
@@ -851,9 +861,12 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 .get(&r.id)
                 .cloned()
                 .unwrap_or((false, String::new()));
+            let has_my_msg = last_mine || my_msg_threads.contains(&r.id);
+            let alias_val = alias.unwrap_or_default();
             Thread {
                 id: r.id,
                 name,
+                alias: alias_val,
                 last,
                 avatar: r.avatar,
                 group: is_group,
@@ -871,6 +884,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 hidden: r.hidden,
                 archived: false,
                 last_mine,
+                has_my_msg,
                 last_sender,
                 label_ids: Vec::new(),
                 member: r.member_count,
@@ -1690,6 +1704,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 },
                 size: 0,
                 detail: if !caption.is_empty() { caption } else { raw_desc },
+                ..Default::default()
             });
         }
         // `share.file` (nhận từ Zalo khác) và `chat.file` (Zalux tự gửi qua
@@ -1725,14 +1740,17 @@ pub fn message_from_row(v: &Value) -> Message {
                 let d = str_of(&c, "description");
                 if looks_like_raw_json(&d) { String::new() } else { d }
             };
+            let (is_folder, file_count) = parse_zalo_folder_meta(&params);
             attachment = Some(Attachment {
                 kind: if kind == "chat.video" { "video".into() } else { "file".into() },
                 url: href.clone(),
                 thumb: str_of(&c, "thumb"),
                 href: href.clone(),
                 title,
-                size: num_of(&params, "fileSize"),
+                size: num_of(&params, "fileSize").max(num_of(&params, "totalSize")),
                 detail: file_desc,
+                is_folder,
+                file_count,
             });
         }
         "chat.sticker" => {
@@ -1775,6 +1793,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 title: text.clone(),
                 size: raw_dur,
                 detail: String::new(),
+                ..Default::default()
             });
         }
         "chat.location" | "chat.location.new" => {
@@ -1815,6 +1834,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 title: addr,
                 size: 0,
                 detail: coords,
+                ..Default::default()
             });
         }
         "chat.recommended" | "chat.link" | "chat.webcontent" | "chat.contact" | "chat.vcard" => {
@@ -1881,6 +1901,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title,
                     size: num_of(&params, "duration"),
                     detail,
+                    ..Default::default()
                 });
             } else if action.eq_ignore_ascii_case("recommened.user")
                 || action.eq_ignore_ascii_case("recommend.user")
@@ -1945,6 +1966,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title: name,
                     size: 0,
                     detail: phone,
+                    ..Default::default()
                 });
             } else if action.eq_ignore_ascii_case("zinstant.bankcard") {
                 let data_url = params
@@ -1969,6 +1991,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title: "Tài khoản ngân hàng".into(),
                     size: 0,
                     detail: custom_msg,
+                    ..Default::default()
                 });
             } else {
                 let thumb = str_of(&c, "thumb");
@@ -2023,6 +2046,7 @@ pub fn message_from_row(v: &Value) -> Message {
                         title: card_title,
                         size: 0,
                         detail: desc,
+                        ..Default::default()
                     });
                 }
             }
@@ -2236,6 +2260,11 @@ fn clean_avatar_url(avatar: &str) -> String {
     }
 }
 
+fn user_global_links() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Nạp sẵn (name, avatar) vào RAM cache dùng chung cho cả `uid` và `global`.
 pub fn seed_user_mini(uid: &str, global: &str, name: &str, avatar: &str) {
     let av = clean_avatar_url(avatar);
@@ -2244,6 +2273,17 @@ pub fn seed_user_mini(uid: &str, global: &str, name: &str, avatar: &str) {
     } else {
         name.trim().to_string()
     };
+    let uid_k = uid.trim();
+    let glob_k = global.trim();
+    if !uid_k.is_empty() && uid_k != "0" && !glob_k.is_empty() && glob_k != "0" && uid_k != glob_k
+    {
+        if let Ok(mut links) = user_global_links().lock() {
+            if links.len() >= 4096 {
+                links.clear();
+            }
+            links.insert(uid_k.to_string(), glob_k.to_string());
+        }
+    }
     if nm.is_empty() && av.is_empty() {
         return;
     }
@@ -2291,6 +2331,34 @@ pub fn cached_user_mini(uid: &str) -> Option<UserMini> {
         .lock()
         .ok()
         .and_then(|m| m.get(key).cloned())
+}
+
+/// Xoá 1 người dùng (cả `uid` lẫn `global_id` liên kết) khỏi RAM cache mini-profile.
+pub fn invalidate_user_mini(uid: &str) {
+    let key = uid.trim();
+    if key.is_empty() {
+        return;
+    }
+    let linked_global = user_global_links()
+        .lock()
+        .ok()
+        .and_then(|links| links.get(key).cloned());
+    if let Ok(mut map) = user_mini_cache().lock() {
+        map.remove(key);
+        if let Some(g) = linked_global {
+            map.remove(&g);
+        }
+    }
+}
+
+/// Xả toàn bộ RAM cache mini-profile (khi đồng bộ lại danh sách bạn bè / alias).
+pub fn clear_user_mini_cache() {
+    if let Ok(mut map) = user_mini_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut links) = user_global_links().lock() {
+        links.clear();
+    }
 }
 
 /// Tra cứu hàng loạt tên + avatar cho danh sách UID/globalId (dùng chung cho Cảm xúc,
@@ -3064,6 +3132,16 @@ pub async fn clear_unread_local(tid: &str) {
     core().mark_thread_read(tid);
 }
 
+/// Chỉ xoá số chưa đọc cục bộ khi `msg_ts` đạt mốc tin mới nhất trong SQLite,
+/// tránh replay tin cũ của chính mình xoá nhầm unread của các tin mới hơn.
+pub async fn clear_unread_local_if_latest(tid: &str, msg_ts: i64) {
+    let tid = tid.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        core().db.mark_thread_read_if_latest(&tid, msg_ts);
+    })
+    .await;
+}
+
 pub async fn typing(tid: &str) {
     if crate::system::window_state::settings().hide_typing {
         return;
@@ -3363,6 +3441,22 @@ pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Ve
     .unwrap_or_default()
 }
 
+/// Gửi danh thiếp của `contact_uid` vào hội thoại `thread_id`, tuỳ chọn kèm `phone`.
+pub async fn send_contact_card(
+    thread_id: &str,
+    contact_uid: &str,
+    phone: Option<&str>,
+) -> Result<(), String> {
+    let res = core()
+        .send_contact_card(thread_id, contact_uid, phone)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(thread_id);
+    }
+    res
+}
+
 pub async fn forward_many(
     from: &str,
     targets: &[String],
@@ -3374,6 +3468,25 @@ pub async fn forward_many(
     }
     let res = core()
         .forward_message(from, payload, targets, msg_type, None)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        for t in targets {
+            invalidate_thread_msg_cache(t);
+        }
+    }
+    res
+}
+
+/// Chuyển tiếp tin nhắn gốc từ SQLite theo `msg_id`/`cli_id` tới danh sách hội thoại đích.
+pub async fn forward_msg_by_id(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    targets: &[String],
+) -> Result<(), String> {
+    let res = core()
+        .forward_message_by_id(tid, msg_id, cli_id, targets)
         .await
         .map(|_| ());
     if res.is_ok() {
@@ -3982,11 +4095,9 @@ pub fn set_message_hidden(
     cli_id: &str,
     ts: i64,
     hidden: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     invalidate_thread_msg_cache(tid);
-    core()
-        .set_message_hidden(tid, msg_id, cli_id, ts, hidden)
-        .map(|_| ())
+    core().set_message_hidden(tid, msg_id, cli_id, ts, hidden)
 }
 
 pub fn set_message_trashed(
@@ -3995,11 +4106,30 @@ pub fn set_message_trashed(
     cli_id: &str,
     ts: i64,
     trashed: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     invalidate_thread_msg_cache(tid);
-    core()
-        .set_message_trashed(tid, msg_id, cli_id, ts, trashed)
-        .map(|_| ())
+    core().set_message_trashed(tid, msg_id, cli_id, ts, trashed)
+}
+
+pub fn permanently_delete_trashed_message(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    ts: i64,
+) -> Result<usize, String> {
+    let res = core().permanently_delete_trashed_message(tid, msg_id, cli_id, ts);
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
+
+pub fn clear_all_trashed_messages() -> Result<usize, String> {
+    let res = core().clear_all_trashed_messages();
+    if res.is_ok() {
+        invalidate_all_msg_caches();
+    }
+    res
 }
 
 pub use zalo_app::db::ThreadInteractionStat;
@@ -4138,6 +4268,17 @@ pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> Str
 /// File đã từng tải về máy trong kho tài khoản (`local_files`, fallback `downloads/` cũ).
 pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
+}
+
+/// Ghi nhận thư mục đã giải nén trên máy vào bảng `local_files` (`kind = "folder"`).
+pub fn register_local_folder(
+    thread_id: &str,
+    url: &str,
+    folder_name: &str,
+    local_dir: &std::path::Path,
+    size_bytes: u64,
+) {
+    core().register_local_folder(thread_id, url, folder_name, local_dir, size_bytes);
 }
 
 /// Pha 1 siêu nhanh (`< 5ms`): thống kê ổ đĩa, dung lượng DB và chỉ mục `local_files`.
@@ -4344,7 +4485,19 @@ pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
     core().set_alias(uid, alias).await.map(|_| ())
 }
 
-pub use zalo_app::media::PhotoGroupMeta;
+pub use zalo_app::media::{FolderSendMeta, PhotoGroupMeta};
+
+pub async fn send_folder(
+    tid: &str,
+    zip_path: &str,
+    folder: &FolderSendMeta,
+) -> Result<(), String> {
+    let res = core().send_folder(tid, zip_path, folder).await.map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
 
 pub async fn send_file(tid: &str, path: &str) -> Result<(), String> {
     let res = core().send_file(tid, path).await.map(|_| ());
@@ -4378,12 +4531,33 @@ pub async fn send_file_with_options(
     res
 }
 
+/// Nhận diện tin nhắn thư mục chuẩn Zalo PC trong `params` của `share.file` (`fType == 2` hoặc
+/// `fdata` chứa `"suffix": "[ZaloPC_Folder]"`) và trích tổng số tệp (`fdata.total` / `fileCount`).
+fn parse_zalo_folder_meta(params: &Value) -> (bool, usize) {
+    let f_type = num_of(params, "fType");
+    let fdata = match params.get("fdata") {
+        Some(Value::String(s)) if !s.trim().is_empty() => parse_jsonish(s),
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => Value::Null,
+    };
+    let has_suffix = str_of(&fdata, "suffix") == "[ZaloPC_Folder]";
+    let is_folder = f_type == 2 || has_suffix;
+    if !is_folder {
+        return (false, 0);
+    }
+    let total = num_of(&fdata, "total")
+        .max(num_of(params, "fileCount"))
+        .max(0) as usize;
+    (true, total)
+}
+
 /// Kiểm tra tin có phải ảnh hoặc video gom được vào cụm album (không gồm GIF/sticker/reply).
 pub fn is_groupable_photo(m: &Message) -> bool {
     if !matches!(m.kind.as_str(), "chat.photo" | "chat.video.msg" | "chat.video")
         || m.sticker.is_some()
         || m.rich.is_some()
         || m.hidden
+        || is_e2ee_message(m)
     {
         return false;
     }
@@ -4512,6 +4686,12 @@ pub async fn sync_cancel() -> Result<Value, String> {
     zalo_app::sync::cancel(shared().core.as_ref())
         .await
         .map(|_| json!({"ok": true}))
+}
+
+/// Dừng khẩn cấp phiên đồng bộ đang chạy (gửi `CMD_SYNC_RELEASE` không chặn trước khi thoát app).
+/// Trả `true` nếu thực sự có phiên đồng bộ vừa được giải phóng.
+pub fn force_stop_sync_now() -> bool {
+    zalo_app::sync::force_stop(shared().core.as_ref())
 }
 
 pub async fn call_invite(peer_uid: &str, video: bool) -> Result<Value, String> {
@@ -4710,6 +4890,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         hidden: bool_of(v, "hidden"),
         archived: bool_of(v, "archived"),
         last_mine: bool_of(v, "lastMine"),
+        has_my_msg: bool_of(v, "hasMyMsg") || bool_of(v, "lastMine"),
         last_sender: str_of(v, "lastSender"),
         label_ids: Vec::new(),
         last_ts: num_of(v, "lastTs"),
@@ -4725,6 +4906,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         derived: bool_of(v, "derived"),
         presence: str_of(v, "presence"),
         last: str_of(v, "last"),
+        alias: str_of(v, "alias"),
         name: str_of(v, "name"),
         id,
         last_reaction: None,
@@ -4743,6 +4925,7 @@ pub struct MeProfile {
     pub global: String,
     pub name: String,
     pub avatar: String,
+    pub full_avatar: String,
     pub status: String,
     pub cover: String,
     pub gender: i64,
@@ -4758,6 +4941,7 @@ pub fn me_profile_from(v: &Value) -> MeProfile {
         global: str_of(v, "global"),
         name: str_of(v, "name"),
         avatar: str_of(v, "avatar"),
+        full_avatar: str_of(v, "full_avatar"),
         status: str_of(v, "status"),
         cover: str_of(v, "cover"),
         gender: num_of(v, "gender"),
@@ -4787,6 +4971,7 @@ pub struct FriendItem {
     pub online: bool,
     pub gender: i64,
     pub sdob: String,
+    pub phone: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4805,6 +4990,7 @@ pub struct UserProfileDetail {
     pub name: String,
     pub zalo_name: String,
     pub avatar: String,
+    pub full_avatar: String,
     pub cover: String,
     pub status: String,
     pub sdob: String,
@@ -4825,6 +5011,7 @@ fn user_profile_from(v: &Value) -> UserProfileDetail {
         name: str_of(v, "name"),
         zalo_name: str_of(v, "zalo_name"),
         avatar: str_of(v, "avatar"),
+        full_avatar: str_of(v, "full_avatar"),
         cover: str_of(v, "cover"),
         status: str_of(v, "status"),
         sdob: str_of(v, "sdob"),
@@ -4857,6 +5044,7 @@ pub async fn friends_list_refresh(force: bool) -> Result<Vec<FriendItem>, String
             online: flag_of(&v, "online"),
             gender: num_of(&v, "gender"),
             sdob: str_of(&v, "sdob"),
+            phone: str_of(&v, "phone"),
         })
         .collect())
 }
@@ -4925,6 +5113,55 @@ pub fn save_notif_read_state(seen_ts: i64, read_ids: &std::collections::HashSet<
         if let Some(json) = json_opt {
             core().db.set_setting("notifs_read_ids", &json);
         }
+    });
+}
+
+/// Đọc danh sách hội thoại "Tìm gần đây" bền vững của tài khoản hiện tại từ SQLite `settings`.
+pub fn load_recent_searches() -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(raw) = core().db.setting("recent_searches") else {
+        return out;
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        for id in list {
+            let clean = id.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+static RECENT_SEARCHES_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Lưu bền vững danh sách "Tìm gần đây" (tối đa 10 mục) vào SQLite `settings` trên luồng nền.
+/// Dùng sequence guard đơn điệu để các thao tác xoá/cập nhật liên tiếp không ghi đè ngược thứ tự.
+pub fn save_recent_searches(ids: &[String]) {
+    let trimmed: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    let Ok(json) = serde_json::to_string(&trimmed) else {
+        return;
+    };
+    let seq = RECENT_SEARCHES_SAVE_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
+    let expected_gen = current_session_gen();
+    crate::app::tokio_rt().spawn_blocking(move || {
+        if current_session_gen() != expected_gen
+            || RECENT_SEARCHES_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq
+        {
+            return;
+        }
+        core().db.set_setting("recent_searches", &json);
     });
 }
 
@@ -5420,6 +5657,7 @@ pub async fn group_info(tid: &str) -> GroupInfo {
         GroupInfo {
             id: str_of(&v, "id"),
             name: str_of(&v, "name"),
+            desc: str_of(&v, "desc"),
             avatar: str_of(&v, "avatar"),
             total: num_of(&v, "total"),
             creator_id,
@@ -5435,6 +5673,14 @@ pub async fn group_info(tid: &str) -> GroupInfo {
 
 pub async fn rename_group(tid: &str, name: &str) -> Result<Value, String> {
     core().rename_group(tid, name).await
+}
+
+pub async fn update_group_info(
+    tid: &str,
+    name: &str,
+    desc: Option<&str>,
+) -> Result<Value, String> {
+    core().update_group_info(tid, name, desc).await
 }
 
 pub async fn pinned(tid: &str) -> Vec<PinnedItem> {
@@ -7291,6 +7537,139 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
     out
 }
 
+/// Tìm các khoảng byte `(range, sprite_pos)` của emoji/emoticon Zalo trong ô soạn tin để hiển thị
+/// trực tiếp bằng ảnh sprite Zalo (`InlineToken`) ngay trong `Textarea`:
+/// - Mã ASCII (`:v`, `:3`, `:D`, `:))`, `/-heart`, `<3`…): cần ranh giới trái hợp lệ (đầu chuỗi,
+///   khoảng trắng, emoji liền trước), và đổi ngay khi
+///   (a) ngay sau nó là khoảng trắng / xuống dòng, hoặc
+///   (b) nó nằm cuối nội dung và **không còn mã nào dài hơn** bắt đầu bằng nó
+///   (`:v`, `:D`, `<3` hiện icon ngay khi gõ xong; `:)` chờ để còn gõ tiếp thành `:))`).
+///   Nhờ vậy `12:30` hay `https://zalo.me:8080` không bao giờ bị nhận nhầm.
+/// - Emoji Unicode (chọn từ Emoji Picker hoặc dán vào): khớp ngay lập tức.
+///
+/// Chi phí `O(n)` cho văn bản thường: chỉ thử khớp tại vị trí có ký tự đầu trùng với ký tự đầu của
+/// một mã trong bảng (chữ cái tiếng Việt có dấu không bao giờ rơi vào nhánh tra cứu nặng).
+fn build_emoji_starters(map: &HashMap<String, String>) -> std::collections::HashSet<char> {
+    let mut starters: std::collections::HashSet<char> = map
+        .keys()
+        .filter_map(|k| k.trim().chars().next())
+        .collect();
+    starters.extend(crate::emoji_shortcode::emoticon_start_chars());
+    starters
+}
+
+fn find_composer_emoji_spans_inner(
+    text: &str,
+    map: &HashMap<String, String>,
+    starters: &std::collections::HashSet<char>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev_was_emoji = false;
+    while i < text.len() {
+        let first_ch = text[i..].chars().next().unwrap_or(' ');
+        if first_ch.is_whitespace() || first_ch == '\u{fe0f}' || first_ch == '\u{200d}' {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        if !starters.contains(&first_ch) {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        let mut hit: Option<(usize, String)> = None;
+        let max_len = 36.min(text.len() - i);
+        for len in (1..=max_len).rev() {
+            let end_idx = i + len;
+            if !text.is_char_boundary(end_idx) {
+                continue;
+            }
+            let slice = &text[i..end_idx];
+            if slice.chars().next_back().is_some_and(char::is_whitespace) {
+                continue;
+            }
+            // Không cắt đôi cụm grapheme có Variation Selector / ZWJ ở ngay phía sau.
+            if text[end_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '\u{fe0f}' || c == '\u{200d}')
+            {
+                continue;
+            }
+            if slice.is_ascii() {
+                if !is_emoji_sep_left(text, i, prev_was_emoji) {
+                    continue;
+                }
+                let right_ok = match text[end_idx..].chars().next() {
+                    Some(c) => c.is_whitespace(),
+                    // Cuối nội dung: đổi ngay nếu không còn mã dài hơn bắt đầu bằng `slice`.
+                    None => !map
+                        .keys()
+                        .any(|k| {
+                            let kt = k.trim();
+                            kt.len() > slice.len() && kt.starts_with(slice)
+                        }),
+                };
+                if !right_ok {
+                    continue;
+                }
+                let pos = emoji_lookup(map, slice).or_else(|| {
+                    crate::emoji_shortcode::lookup_shortcode(slice)
+                        .and_then(|uni| emoji_lookup(map, &uni))
+                });
+                if let Some(pos) = pos {
+                    hit = Some((len, pos));
+                    break;
+                }
+            } else if let Some(pos) = emoji_lookup(map, slice) {
+                hit = Some((len, pos));
+                break;
+            }
+        }
+        if let Some((len, pos)) = hit {
+            out.push((i..i + len, pos));
+            i += len;
+            prev_was_emoji = true;
+        } else {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+        }
+    }
+    out
+}
+
+pub fn find_composer_emoji_spans_with_map(
+    text: &str,
+    map: &HashMap<String, String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let starters = build_emoji_starters(map);
+    find_composer_emoji_spans_inner(text, map, &starters)
+}
+
+/// Tìm danh sách `(byte_range, sprite_pos)` cho ô soạn tin dựa trên bộ sprite Zalo đã nạp.
+pub fn find_composer_emoji_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    static EMOJI_STARTERS: OnceLock<std::collections::HashSet<char>> = OnceLock::new();
+    if EMOJI_PACK
+        .get()
+        .map(|p| p.sprite.is_empty())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Some(map) = EMOJI_MAP.get() else {
+        return Vec::new();
+    };
+    let starters = EMOJI_STARTERS.get_or_init(|| build_emoji_starters(map));
+    find_composer_emoji_spans_inner(text, map, starters)
+}
+
 pub async fn send_sticker(tid: &str, sid: i64, cid: i64, kind: i64) -> Result<(), String> {
     let res = core()
         .send_sticker(tid, sid, cid, Some(kind))
@@ -7662,7 +8041,50 @@ pub fn format_msg_preview(is_group: bool, m: &Message) -> String {
     }
 }
 
+/// Nhận diện chuỗi Base64 chuẩn (RFC 4648) chứa gói mã hoá đầu cuối Zalo (Signal Protocol v3):
+/// - Double Ratchet (`0x0a 0x21`): header `[0x00..=0x03, 0x33, 0x0A, 0x21]` (ratchet key 33 byte), tối thiểu 48 byte giải mã.
+/// - PreKeySignalMessage (`0x08`): header `[0x00..=0x03, 0x33, 0x08, ..]`, tối thiểu 64 byte giải mã.
+pub fn is_e2ee_ciphertext(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 64 || !trimmed.len().is_multiple_of(4) {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) else {
+        return false;
+    };
+    if decoded.len() < 48 {
+        return false;
+    }
+    let b0 = decoded[0];
+    let b1 = decoded[1];
+    let b2 = decoded[2];
+    let b3 = decoded[3];
+    b0 <= 0x03
+        && b1 == 0x33
+        && ((b2 == 0x0a && b3 == 0x21) || (b2 == 0x08 && decoded.len() >= 64))
+}
+
+/// Kiểm tra tin nhắn có chứa payload mã hoá đầu cuối (E2EE) chưa giải mã được hay không
+/// (áp dụng cho cả tin chữ lẫn tệp/ảnh E2EE).
+pub fn is_e2ee_message(m: &Message) -> bool {
+    if is_e2ee_ciphertext(&m.text) {
+        return true;
+    }
+    if let Some(att) = m.attachment.as_ref() {
+        if is_e2ee_ciphertext(&att.title)
+            || is_e2ee_ciphertext(&att.url)
+            || is_e2ee_ciphertext(&att.href)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn preview_text(m: &Message) -> String {
+    if is_e2ee_message(m) {
+        return "[Tin nhắn mã hoá đầu cuối]".to_string();
+    }
     let t_clean = m.text.trim();
     let label: String = match m.kind.as_str() {
         "chat.undo" => "Tin nhắn đã được thu hồi".to_string(),
@@ -9406,5 +9828,157 @@ mod tests {
                 assert_eq!(att.url, att.href);
             }
         }
+    }
+
+    #[test]
+    fn e2ee_ciphertext_detector_matches_signal_v3_and_ignores_plain_text() {
+        let sample1 = "AjMKIQU6V7Bn9KiJc0TtI53Z5R1+8EhwcXIU+g5XvrXrDDYZJRAFGAAiEJqjzK/O4ebJ0pabQ0iUyCx8ecil/NacYw==";
+        let sample2 = "ATMKIQUIDDCO1PXTVuRvcifS6x5OHmnnHcjZN/lR5hh4eWPIExACGAAiIPJq0W17ANeC9LPfht8Mq8T/ZTkMuqVBN0bik/rAZjlG448Sr7Yc4fk=";
+        assert!(is_e2ee_ciphertext(sample1));
+        assert!(is_e2ee_ciphertext(sample2));
+        assert!(!is_e2ee_ciphertext("thấy khách than quá kk"));
+        assert!(!is_e2ee_ciphertext("https://example.com/some/very/long/path/without/spaces"));
+        assert!(!is_e2ee_ciphertext("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        // Base64 có dấu '=' nằm giữa chuỗi phải bị từ chối.
+        let bad_pad = "AjMKIQU6V7Bn9KiJc0TtI53Z5R1+8Ehw=XIU+g5XvrXrDDYZJRAFGAAiEJqjzK/O4ebJ0pabQ0iUyCx8ecil/NacYw==";
+        assert!(!is_e2ee_ciphertext(bad_pad));
+
+        // Nhánh PreKeySignalMessage (0x08): >= 64 byte hợp lệ, < 64 byte bị từ chối.
+        let mut prekey_ok = vec![0u8; 72];
+        prekey_ok[0] = 0x01;
+        prekey_ok[1] = 0x33;
+        prekey_ok[2] = 0x08;
+        let prekey_ok_b64 = base64::engine::general_purpose::STANDARD.encode(&prekey_ok);
+        assert!(is_e2ee_ciphertext(&prekey_ok_b64));
+
+        let mut prekey_short = vec![0u8; 52];
+        prekey_short[0] = 0x01;
+        prekey_short[1] = 0x33;
+        prekey_short[2] = 0x08;
+        let prekey_short_b64 = base64::engine::general_purpose::STANDARD.encode(&prekey_short);
+        assert!(!is_e2ee_ciphertext(&prekey_short_b64));
+
+        let m = Message {
+            text: sample2.to_string(),
+            ..Default::default()
+        };
+        assert!(is_e2ee_message(&m));
+        assert_eq!(preview_text(&m), "[Tin nhắn mã hoá đầu cuối]");
+
+        let m_file = Message {
+            kind: "share.file".to_string(),
+            attachment: Some(Attachment {
+                kind: "file".to_string(),
+                title: sample1.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(is_e2ee_message(&m_file));
+        assert_eq!(preview_text(&m_file), "[Tin nhắn mã hoá đầu cuối]");
+
+        // Ảnh E2EE không được gom vào album với ảnh khác.
+        let m_e2ee_photo = Message {
+            kind: "chat.photo".to_string(),
+            attachment: Some(Attachment {
+                kind: "image".to_string(),
+                url: sample1.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!is_groupable_photo(&m_e2ee_photo));
+    }
+
+    #[test]
+    fn composer_emoji_spans_inline_rules() {
+        let mut map = HashMap::new();
+        for (code, pos) in [
+            (":v", "-1px 0px"),
+            (":3", "-2px 0px"),
+            (":D", "-3px 0px"),
+            (":)", "-4px 0px"),
+            (":))", "-5px 0px"),
+            ("<3", "-6px 0px"),
+            ("/-heart", "-7px 0px"),
+            ("😄", "-3px 0px"),
+            ("❤", "-8px 0px"),
+        ] {
+            map.insert(code.to_string(), pos.to_string());
+        }
+        let spans = |t: &str| find_composer_emoji_spans_with_map(t, &map);
+
+        // Mã gõ xong và không còn mã dài hơn: đổi ngay, không cần dấu cách.
+        assert_eq!(spans(":v"), vec![(0..2, "-1px 0px".to_string())]);
+        assert_eq!(spans("haha :3"), vec![(5..7, "-2px 0px".to_string())]);
+        assert_eq!(spans("yêu <3"), vec![(5..7, "-6px 0px".to_string())]);
+        assert_eq!(spans("/-heart"), vec![(0..7, "-7px 0px".to_string())]);
+
+        // `:)` còn có thể gõ tiếp thành `:))` nên chờ dấu cách; `:))` đổi ngay.
+        assert!(spans(":)").is_empty());
+        assert_eq!(spans(":) "), vec![(0..2, "-4px 0px".to_string())]);
+        assert_eq!(spans(":))"), vec![(0..3, "-5px 0px".to_string())]);
+
+        // Có dấu cách / xuống dòng ngay sau thì đổi như thường.
+        assert_eq!(
+            spans("haha :3 :D\n"),
+            vec![
+                (5..7, "-2px 0px".to_string()),
+                (8..10, "-3px 0px".to_string()),
+            ]
+        );
+
+        // Không bao giờ nhận nhầm giờ giấc, URL, từ dính liền hay mã nằm giữa chữ.
+        assert!(spans("12:30 ").is_empty());
+        assert!(spans("https://zalo.me:3 ").is_empty());
+        assert!(spans("ok:v").is_empty());
+        assert!(spans(":vui").is_empty());
+
+        // Emoji Unicode khớp ngay và ôm trọn Variation Selector-16.
+        assert_eq!(
+            spans("ok 😄"),
+            vec![(3.."ok 😄".len(), "-3px 0px".to_string())]
+        );
+        let heart = "❤️";
+        assert_eq!(spans(heart), vec![(0..heart.len(), "-8px 0px".to_string())]);
+
+        // Văn bản tiếng Việt dài không chứa emoji không được quét nặng và không có kết quả giả.
+        let vi = "Tiếng Việt có dấu đầy đủ, không có emoji nào cả. ".repeat(400);
+        assert!(spans(&vi).is_empty());
+    }
+
+    #[test]
+    fn parses_zalo_pc_folder_share_file_payload() {
+        let raw_content = r#"{"title":"plan.zip","description":"","href":"https://file-stal-21.dlfl.vn/no/abc/def","thumb":"","childnumber":0,"action":"","params":"{\"fileSize\":\"452441\", \"checksum\":\"8f5faf85fac78affcfe01e213a8f74b7\", \"checksumSha\":\"null\", \"fileExt\":\"zip\", \"fdata\":\"{\\\"type\\\":1,\\\"cntImg\\\":0,\\\"total\\\":17,\\\"ver\\\":2,\\\"suffix\\\":\\\"[ZaloPC_Folder]\\\"}\", \"fType\":2}","type":""}"#;
+        let row = json!({
+            "msgId": "8591819331699",
+            "from": "them",
+            "sender": "Dô La",
+            "text": "plan.zip",
+            "ts": 1797095265995i64,
+            "msg_type": "share.file",
+            "content": raw_content,
+        });
+        let msg = message_from_row(&row);
+        let att = msg.attachment.expect("folder attachment");
+        assert_eq!(att.kind, "file");
+        assert!(att.is_folder);
+        assert_eq!(att.file_count, 17);
+        assert_eq!(att.size, 452441);
+        assert_eq!(att.title, "plan.zip");
+
+        let plain_zip = json!({
+            "msgId": "8591803592000",
+            "from": "me",
+            "text": "cordis-tutorial.zip",
+            "ts": 1797094392955i64,
+            "msg_type": "share.file",
+            "content": r#"{"title":"cordis-tutorial.zip","href":"https://ot146.dlfl.vn/a/b","params":"{\"fileSize\":\"40550\",\"fileExt\":\"zip\",\"fdata\":\"{}\",\"fType\":1}"}"#,
+        });
+        let m_zip = message_from_row(&plain_zip);
+        let att_zip = m_zip.attachment.expect("zip attachment");
+        assert!(!att_zip.is_folder);
+        assert_eq!(att_zip.file_count, 0);
     }
 }

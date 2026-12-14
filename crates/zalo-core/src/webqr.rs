@@ -19,11 +19,32 @@ pub(crate) fn jar() -> &'static Mutex<HashMap<String, String>> {
 pub(crate) fn absorb_cookies(headers: &reqwest::header::HeaderMap) {
     let mut j = jar().lock().unwrap_or_else(|e| e.into_inner());
     for v in headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
-        let first = v.split(';').next().unwrap_or("");
+        let mut parts = v.split(';');
+        let first = parts.next().unwrap_or("");
+        let is_expired_attr = parts.any(|attr| {
+            let Some((ak, av)) = attr.split_once('=') else {
+                return false;
+            };
+            let ak = ak.trim().to_ascii_lowercase();
+            let av = av.trim();
+            if ak == "max-age" {
+                av.parse::<i64>().is_ok_and(|n| n <= 0)
+            } else if ak == "expires" {
+                let low = av.to_ascii_lowercase();
+                low.contains("1970") || low.contains("1969")
+            } else {
+                false
+            }
+        });
         if let Some((k, val)) = first.split_once('=') {
             let k = k.trim();
             let val = val.trim();
-            if k.is_empty() || val.is_empty() || val.eq_ignore_ascii_case("EXPIRED") {
+            if k.is_empty()
+                || val.is_empty()
+                || is_expired_attr
+                || val.eq_ignore_ascii_case("EXPIRED")
+                || val.eq_ignore_ascii_case("deleted")
+            {
                 j.remove(k);
             } else {
                 j.insert(k.to_string(), val.to_string());
@@ -545,5 +566,34 @@ mod tests {
         assert_eq!(truncate_utf8(vi, 5), "Nguy");
         assert_eq!(truncate_utf8(vi, 6), "Nguy");
         assert_eq!(truncate_utf8(vi, 7), "Nguyễ");
+    }
+
+    #[test]
+    fn absorb_cookies_removes_expired_and_spaced_max_age_zero() {
+        let mut h1 = HeaderMap::new();
+        h1.append(SET_COOKIE, HeaderValue::from_static("test_c1=val1; Path=/"));
+        h1.append(SET_COOKIE, HeaderValue::from_static("test_c2=val2; Path=/"));
+        absorb_cookies(&h1);
+        {
+            let j = jar().lock().unwrap();
+            assert_eq!(j.get("test_c1").map(String::as_str), Some("val1"));
+            assert_eq!(j.get("test_c2").map(String::as_str), Some("val2"));
+        }
+
+        let mut h2 = HeaderMap::new();
+        h2.append(
+            SET_COOKIE,
+            HeaderValue::from_static("test_c1=val1; Max-Age = 0; Path=/"),
+        );
+        h2.append(
+            SET_COOKIE,
+            HeaderValue::from_static(
+                "test_c2=val2; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+            ),
+        );
+        absorb_cookies(&h2);
+        let j = jar().lock().unwrap();
+        assert!(!j.contains_key("test_c1"));
+        assert!(!j.contains_key("test_c2"));
     }
 }

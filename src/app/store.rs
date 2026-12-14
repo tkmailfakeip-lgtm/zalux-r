@@ -55,6 +55,8 @@ pub struct AppStore {
     pub search_scope: usize,
     pub search_msg_filter: Option<&'static str>,
     pub recent_searches: Vec<String>,
+    pub recent_searches_loaded: bool,
+    pub recent_searches_version: u64,
     pub only_unread: bool,
     pub only_groups: bool,
     pub stranger_filter: bool,
@@ -78,6 +80,8 @@ pub struct AppStore {
     pub composer_fmt_open: bool,
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
+    /// Bản nháp soạn dở lưu riêng theo từng `thread_id` (tách biệt hoàn toàn giữa các hội thoại).
+    pub thread_drafts: HashMap<String, ThreadDraft>,
     pub typing_until: u64,
 
     // --- Panel Thông tin & Popup Nhóm/Người ---
@@ -86,6 +90,8 @@ pub struct AppStore {
     pub group_popup_settings: bool,
     pub group_popup_members: bool,
     pub group_call_invite_open: bool,
+    /// Hộp thoại "Gửi danh thiếp" đang mở.
+    pub send_card_open: bool,
     pub group_call_pick_open: bool,
     pub poll_detail_edit: bool,
     pub info_tab: usize,
@@ -146,6 +152,7 @@ pub struct AppStore {
     pub hovered_msg_idx: Option<usize>,
     pub hovered_msg_gen: u64,
     pub forward_for: Option<usize>,
+    pub forward_media: Option<ForwardMediaTarget>,
     pub forward_search: String,
     pub reply_to: Option<api::Message>,
     pub logout_confirm: bool,
@@ -199,6 +206,19 @@ pub struct AppStore {
     pub compact_sidebar_open: bool,
     pub sidebar_drawer_gen: u64,
     pub info_drawer_gen: u64,
+    /// Chế độ thu gọn Rail + Sidebar desktop (#31) kèm ngăn kéo nổi & stack bubble tin mới.
+    pub desktop_sidebar_collapsed: bool,
+    pub collapsed_drawer_open: bool,
+    pub unread_peek_open: bool,
+    pub collapsed_peek_bubbles: Vec<CollapsedPeekBubble>,
+    pub peek_hover_paused: bool,
+    pub peek_hovered_tid: Option<String>,
+    pub peek_timer_running: bool,
+    pub peek_bubble_seq: u64,
+    pub droplet_eject_gen: u64,
+    pub droplet_absorb_gen: u64,
+    pub liquid_cue_seq: u64,
+    pub pending_liquid_cues: Vec<LiquidBridgeCue>,
 
     // --- Danh bạ, Lời mời kết bạn, Bình chọn, Thông báo, Tin ẩn ---
     pub contacts_tab: usize,
@@ -210,6 +230,8 @@ pub struct AppStore {
     pub create_group_open: bool,
     pub invite_group_open: bool,
     pub poll_modal_open: bool,
+    pub reminder_modal_open: bool,
+    pub todo_modal_open: bool,
     pub poll_prefill: Option<api::PollInfo>,
     pub poll_copy_detail: String,
     pub reminder_detail: Option<ReminderDetailState>,
@@ -299,6 +321,8 @@ impl AppStore {
             search_scope: 0,
             search_msg_filter: None,
             recent_searches: Vec::new(),
+            recent_searches_loaded: false,
+            recent_searches_version: 0,
             only_unread: false,
             only_groups: false,
             stranger_filter: false,
@@ -317,15 +341,25 @@ impl AppStore {
             pin_matched_tids: HashSet::new(),
             draft: String::new(),
             pending_attachments: Vec::new(),
-            composer_fmt_open: false,
-            composer_fmt: ComposerFmt::default(),
+            composer_fmt_open: settings.composer_fmt.open,
+            composer_fmt: ComposerFmt {
+                bold: settings.composer_fmt.bold,
+                italic: settings.composer_fmt.italic,
+                underline: settings.composer_fmt.underline,
+                strike: settings.composer_fmt.strike,
+                font_size: settings.composer_fmt.font_size,
+                color: settings.composer_fmt.color.clone(),
+                ..Default::default()
+            },
             rich_styles_json: None,
+            thread_drafts: HashMap::new(),
             typing_until: 0,
             show_info: false,
             group_popup_open: false,
             group_popup_settings: false,
             group_popup_members: false,
             group_call_invite_open: false,
+            send_card_open: false,
             group_call_pick_open: false,
             poll_detail_edit: false,
             info_tab: 0,
@@ -380,6 +414,7 @@ impl AppStore {
             hovered_msg_idx: None,
             hovered_msg_gen: 0,
             forward_for: None,
+            forward_media: None,
             forward_search: String::new(),
             reply_to: None,
             logout_confirm: false,
@@ -416,7 +451,7 @@ impl AppStore {
             react_detail: None,
             msg_detail: None,
             flash_ts: 0,
-            shell_settings: settings,
+            shell_settings: settings.clone(),
             me: api::MeProfile::default(),
             person_card: None,
             rail_tab: 0,
@@ -426,6 +461,18 @@ impl AppStore {
             compact_sidebar_open: false,
             sidebar_drawer_gen: 0,
             info_drawer_gen: 0,
+            desktop_sidebar_collapsed: settings.sidebar_collapsed,
+            collapsed_drawer_open: false,
+            unread_peek_open: false,
+            collapsed_peek_bubbles: Vec::new(),
+            peek_hover_paused: false,
+            peek_hovered_tid: None,
+            peek_timer_running: false,
+            peek_bubble_seq: 0,
+            droplet_eject_gen: 0,
+            droplet_absorb_gen: 0,
+            liquid_cue_seq: 0,
+            pending_liquid_cues: Vec::new(),
             contacts_tab: 0,
             friends: Vec::new(),
             friends_loading: false,
@@ -435,6 +482,8 @@ impl AppStore {
             create_group_open: false,
             invite_group_open: false,
             poll_modal_open: false,
+            reminder_modal_open: false,
+            todo_modal_open: false,
             poll_prefill: None,
             poll_copy_detail: String::new(),
             reminder_detail: None,
@@ -469,11 +518,330 @@ impl AppStore {
         }
     }
 
+    /// Đặt trạng thái thu gọn Rail + Sidebar desktop (`Ctrl+B` hoặc bấm giọt nước).
+    pub fn set_desktop_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.desktop_sidebar_collapsed = collapsed;
+        self.collapsed_drawer_open = false;
+        self.unread_peek_open = false;
+        if !collapsed {
+            self.collapsed_peek_bubbles.clear();
+            self.peek_hover_paused = false;
+            self.peek_hovered_tid = None;
+            self.pending_liquid_cues.clear();
+        }
+        self.sidebar_drawer_gen = self.sidebar_drawer_gen.wrapping_add(1);
+    }
+
+    fn push_liquid_cue(&mut self, kind: LiquidBridgeKind, slot_idx: usize, stack_len: usize) {
+        self.liquid_cue_seq = self.liquid_cue_seq.wrapping_add(1);
+        let seq = self.liquid_cue_seq;
+        self.pending_liquid_cues.push(LiquidBridgeCue {
+            seq,
+            kind,
+            slot_idx,
+            stack_len: stack_len.max(1),
+        });
+        if self.pending_liquid_cues.len() > 8 {
+            let excess = self.pending_liquid_cues.len() - 8;
+            self.pending_liquid_cues.drain(0..excess);
+        }
+    }
+
+    /// Đẩy hội thoại có tin mới lên đỉnh Slot 0 (đẩy các bubble cũ xuống +1)
+    /// hoặc bay thẳng từ Slot `k > 0` lên Slot 0 nếu đã có mặt (tối đa 4 bubble).
+    pub fn push_or_promote_peek_bubble(
+        &mut self,
+        thread_id: String,
+        name: String,
+        avatar: String,
+        preview: String,
+        ttl_ms: u32,
+    ) -> u64 {
+        const MAX_PEEK_BUBBLES: usize = 4;
+        self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+        let gen = self.peek_bubble_seq;
+        let expires_at = std::time::Instant::now()
+            + std::time::Duration::from_millis(ttl_ms.clamp(1500, 15000) as u64);
+
+        if let Some(pos) = self
+            .collapsed_peek_bubbles
+            .iter()
+            .position(|b| b.thread_id == thread_id)
+        {
+            let mut item = self.collapsed_peek_bubbles.remove(pos);
+            let was_exiting = item.exiting;
+            item.name = name;
+            if !avatar.is_empty() {
+                item.avatar = avatar;
+            }
+            item.preview = preview;
+            item.unread_delta = item.unread_delta.saturating_add(1);
+            item.slot_from = pos;
+            item.slot_to = 0;
+            item.anim_gen = gen;
+            item.timer_gen = gen;
+            item.entering = was_exiting && pos == 0;
+            item.promoted = pos > 0;
+            item.exiting = false;
+            item.expires_at = expires_at;
+
+            for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
+                if i < pos {
+                    b.slot_from = i;
+                    b.slot_to = i + 1;
+                    b.entering = false;
+                    b.promoted = false;
+                    b.anim_gen = gen;
+                } else {
+                    b.slot_from = i + 1;
+                    b.slot_to = i + 1;
+                }
+            }
+            self.collapsed_peek_bubbles.insert(0, item);
+            self.droplet_eject_gen = self.droplet_eject_gen.wrapping_add(1);
+            if was_exiting && pos == 0 {
+                let len = self.collapsed_peek_bubbles.len();
+                self.push_liquid_cue(LiquidBridgeKind::Split, 0, len);
+            }
+        } else {
+            for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
+                b.slot_from = i;
+                b.slot_to = i + 1;
+                b.entering = false;
+                b.promoted = false;
+                b.anim_gen = gen;
+            }
+            self.collapsed_peek_bubbles.insert(
+                0,
+                CollapsedPeekBubble {
+                    thread_id,
+                    name,
+                    avatar,
+                    preview,
+                    unread_delta: 1,
+                    slot_from: 0,
+                    slot_to: 0,
+                    anim_gen: gen,
+                    timer_gen: gen,
+                    entering: true,
+                    promoted: false,
+                    exiting: false,
+                    expires_at,
+                },
+            );
+            let mut evicted_any = false;
+            if self.collapsed_peek_bubbles.len() > MAX_PEEK_BUBBLES {
+                let evicted: Vec<String> = self.collapsed_peek_bubbles[MAX_PEEK_BUBBLES..]
+                    .iter()
+                    .map(|b| b.thread_id.clone())
+                    .collect();
+                self.collapsed_peek_bubbles.truncate(MAX_PEEK_BUBBLES);
+                if self
+                    .peek_hovered_tid
+                    .as_deref()
+                    .is_some_and(|h| evicted.iter().any(|e| e == h))
+                {
+                    self.peek_hovered_tid = None;
+                    self.peek_hover_paused = false;
+                }
+                self.droplet_absorb_gen = self.droplet_absorb_gen.wrapping_add(1);
+                evicted_any = true;
+            }
+            let len = self.collapsed_peek_bubbles.len();
+            self.droplet_eject_gen = self.droplet_eject_gen.wrapping_add(1);
+            self.push_liquid_cue(LiquidBridgeKind::Split, 0, len);
+            if evicted_any {
+                self.push_liquid_cue(
+                    LiquidBridgeKind::Join,
+                    MAX_PEEK_BUBBLES.saturating_sub(1),
+                    MAX_PEEK_BUBBLES,
+                );
+            }
+        }
+        gen
+    }
+
+    /// Cập nhật trạng thái chuột đang rê lên bubble nào (tự giải phóng nếu bubble đó bị gỡ).
+    pub fn set_peek_bubble_hover(&mut self, thread_id: &str, hovered: bool) {
+        if hovered {
+            self.peek_hovered_tid = Some(thread_id.to_string());
+            self.peek_hover_paused = true;
+        } else if self.peek_hovered_tid.as_deref() == Some(thread_id) {
+            self.peek_hovered_tid = None;
+            self.peek_hover_paused = false;
+        }
+    }
+
+    /// Gỡ một bubble khỏi stack (khi người dùng mở hội thoại hoặc hết giờ thu về giọt nước).
+    pub fn dismiss_peek_bubble(&mut self, thread_id: &str, absorbed: bool) -> bool {
+        let Some(pos) = self
+            .collapsed_peek_bubbles
+            .iter()
+            .position(|b| b.thread_id == thread_id)
+        else {
+            return false;
+        };
+        self.collapsed_peek_bubbles.remove(pos);
+        if self.peek_hovered_tid.as_deref() == Some(thread_id)
+            || self.collapsed_peek_bubbles.is_empty()
+        {
+            self.peek_hovered_tid = None;
+            self.peek_hover_paused = false;
+        }
+        self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+        let gen = self.peek_bubble_seq;
+        for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
+            let old = if i >= pos { i + 1 } else { i };
+            b.slot_from = old;
+            b.slot_to = i;
+            b.entering = false;
+            b.promoted = false;
+            b.anim_gen = gen;
+        }
+        if absorbed {
+            self.droplet_absorb_gen = self.droplet_absorb_gen.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Gỡ bubble chỉ khi vẫn đang `exiting` đúng thế hệ `expected_gen` (chống timer cũ xoá nhầm bubble vừa nhận tin mới).
+    pub fn dismiss_exiting_peek_bubble(
+        &mut self,
+        thread_id: &str,
+        expected_gen: u64,
+        absorbed: bool,
+    ) -> bool {
+        let still_matches = self.collapsed_peek_bubbles.iter().any(|b| {
+            b.thread_id == thread_id && b.exiting && b.anim_gen == expected_gen
+        });
+        if !still_matches {
+            return false;
+        }
+        self.dismiss_peek_bubble(thread_id, absorbed)
+    }
+
+    /// Đánh dấu một bubble đang chạy hiệu ứng trượt thu gọn về giọt nước (trả về `Some(anim_gen)` để khớp khi gỡ).
+    pub fn mark_peek_bubble_exiting(&mut self, thread_id: &str) -> Option<u64> {
+        let stack_len = self.collapsed_peek_bubbles.len().max(1);
+        let mut matched_slot = None;
+        let mut out_gen = None;
+        if let Some(b) = self
+            .collapsed_peek_bubbles
+            .iter_mut()
+            .find(|b| b.thread_id == thread_id && !b.exiting)
+        {
+            self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+            let gen = self.peek_bubble_seq;
+            matched_slot = Some(b.slot_to);
+            b.exiting = true;
+            b.entering = false;
+            b.promoted = false;
+            b.slot_from = b.slot_to;
+            b.anim_gen = gen;
+            if self.peek_hovered_tid.as_deref() == Some(thread_id) {
+                self.peek_hovered_tid = None;
+                self.peek_hover_paused = false;
+            }
+            out_gen = Some(gen);
+        }
+        if let Some(slot_idx) = matched_slot {
+            self.push_liquid_cue(LiquidBridgeKind::Join, slot_idx, stack_len);
+        }
+        out_gen
+    }
+
+    /// Đánh dấu mọi bubble đã hết hạn chuyển sang trạng thái trượt thu gọn (trả về `(tid, anim_gen)`).
+    pub fn mark_due_peek_bubbles_exiting(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Vec<(String, u64)> {
+        if self.peek_hover_paused || self.collapsed_peek_bubbles.is_empty() {
+            return Vec::new();
+        }
+        let due: Vec<String> = self
+            .collapsed_peek_bubbles
+            .iter()
+            .filter(|b| !b.exiting && b.expires_at <= now)
+            .map(|b| b.thread_id.clone())
+            .collect();
+        let mut marked = Vec::new();
+        for tid in due {
+            if let Some(gen) = self.mark_peek_bubble_exiting(&tid) {
+                marked.push((tid, gen));
+            }
+        }
+        marked
+    }
+
+    /// Tổng số tin chưa đọc trên các hội thoại không ẩn để hiển thị trên giọt nước thu gọn.
+    pub fn total_visible_unread(&self) -> u32 {
+        self.threads
+            .iter()
+            .filter(|t| !t.hidden && !t.muted)
+            .map(|t| u32::try_from(t.unread.max(0)).unwrap_or(u32::MAX))
+            .fold(0u32, |acc, n| acc.saturating_add(n))
+    }
+
     /// Cập nhật `group_info` đồng bộ cùng chỉ mục `Arc<GroupMemberIndex>` để render 120Hz tra cứu `O(1)`.
     pub fn set_group_info(&mut self, info: api::GroupInfo) {
         self.group_member_index =
             std::sync::Arc::new(api::GroupMemberIndex::from_members(&info.members));
         self.group_info = info;
+        if self.is_active_group_send_locked() {
+            self.sticker_open = false;
+            self.reply_to = None;
+        }
+    }
+
+    /// Trả về `true` nếu hội thoại nhóm `tid` đã bật khoá gửi tin nhắn (`lockSendMsg`)
+    /// và tài khoản hiện tại không phải trưởng/phó nhóm.
+    pub fn is_group_send_locked(&self, tid: &str) -> bool {
+        let is_group = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.group)
+            .unwrap_or(false);
+        if !is_group {
+            return false;
+        }
+        let same_gid = |a: &str, b: &str| {
+            let na = a.trim().strip_prefix("group/").unwrap_or(a.trim());
+            let nb = b.trim().strip_prefix("group/").unwrap_or(b.trim());
+            !na.is_empty() && na == nb
+        };
+        let gi = if same_gid(&self.group_info.id, tid) {
+            &self.group_info
+        } else if let Some(cached) = self.group_info_cache.get(tid) {
+            cached
+        } else {
+            return false;
+        };
+        if !gi.settings.lock_send_msg {
+            return false;
+        }
+        let me_uid = if !self.me.uid.is_empty() {
+            self.me.uid.as_str()
+        } else {
+            self.my_uid.as_str()
+        };
+        if !me_uid.is_empty() {
+            let is_leader = !gi.creator_id.is_empty() && gi.creator_id == me_uid;
+            let is_admin = is_leader
+                || gi.admin_ids.iter().any(|a| a == me_uid)
+                || gi.members.iter().any(|m| m.uid == me_uid && m.admin);
+            if is_admin {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Trả về `true` nếu hội thoại đang mở là nhóm không cho phép tài khoản hiện tại gửi tin nhắn.
+    pub fn is_active_group_send_locked(&self) -> bool {
+        self.active
+            .as_deref()
+            .is_some_and(|tid| self.is_group_send_locked(tid))
     }
 
     /// Chèn `GroupInfo` vào `group_info_cache` có trần tối đa `GROUP_INFO_CACHE_CAP` (64).
@@ -583,9 +951,18 @@ impl AppStore {
 
         self.draft.clear();
         self.pending_attachments.clear();
-        self.composer_fmt_open = false;
-        self.composer_fmt.clear();
+        self.composer_fmt_open = self.shell_settings.composer_fmt.open;
+        self.composer_fmt = ComposerFmt {
+            bold: self.shell_settings.composer_fmt.bold,
+            italic: self.shell_settings.composer_fmt.italic,
+            underline: self.shell_settings.composer_fmt.underline,
+            strike: self.shell_settings.composer_fmt.strike,
+            font_size: self.shell_settings.composer_fmt.font_size,
+            color: self.shell_settings.composer_fmt.color.clone(),
+            ..Default::default()
+        };
         self.rich_styles_json = None;
+        self.thread_drafts.clear();
         self.typing_until = 0;
         self.reply_to = None;
 
@@ -598,6 +975,13 @@ impl AppStore {
         self.thread_mute_sub = false;
         self.side_ctx = None;
         self.side_filter_open = false;
+        self.collapsed_drawer_open = false;
+        self.unread_peek_open = false;
+        self.collapsed_peek_bubbles.clear();
+        self.peek_hover_paused = false;
+        self.peek_hovered_tid = None;
+        self.peek_timer_running = false;
+        self.pending_liquid_cues.clear();
         self.at_bottom = true;
         self.unread_below = 0;
         self.uploads.clear();
@@ -628,6 +1012,7 @@ impl AppStore {
         self.group_popup_settings = false;
         self.group_popup_members = false;
         self.group_call_invite_open = false;
+        self.send_card_open = false;
         self.group_call_pick_open = false;
         self.add_to_group_for = None;
         self.confirm_thread_act = None;
@@ -635,6 +1020,8 @@ impl AppStore {
         self.label_filter = None;
         self.conv_labels.clear();
         self.recent_searches.clear();
+        self.recent_searches_loaded = false;
+        self.recent_searches_version = self.recent_searches_version.wrapping_add(1);
         self.unlocked_hidden.clear();
 
         self.sticker_open = false;
@@ -670,6 +1057,8 @@ impl AppStore {
         self.poll_detail_modal = None;
         self.poll_detail_edit = false;
         self.poll_modal_open = false;
+        self.reminder_modal_open = false;
+        self.todo_modal_open = false;
         self.poll_prefill = None;
         self.poll_copy_detail.clear();
         self.create_group_open = false;
@@ -681,6 +1070,7 @@ impl AppStore {
         self.selected_msgs.clear();
         self.forward_for = None;
         self.forward_batch = None;
+        self.forward_media = None;
         self.forward_search.clear();
         self.saved_files.clear();
         self.downloading_files.clear();
@@ -696,6 +1086,136 @@ impl AppStore {
     pub fn active_thread(&self) -> Option<&api::Thread> {
         let tid = self.active.as_deref()?;
         self.threads.iter().find(|t| t.id == tid)
+    }
+
+    /// Kiểm tra ô soạn tin hiện tại có nội dung soạn dở (chữ không rỗng hoặc ảnh/tệp dán sẵn) không.
+    pub fn has_active_composer_draft(&self) -> bool {
+        !self.draft.trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    /// Đồng bộ trạng thái soạn tin hiện tại vào `thread_drafts` cho hội thoại đang mở.
+    /// Trả về `true` nếu danh sách sidebar cần vẽ lại (hội thoại mới có nháp, vừa xoá hết nháp,
+    /// hoặc vừa nhảy lên vị trí nháp mới nhất).
+    pub fn sync_active_draft(&mut self, now_ms: i64) -> bool {
+        let Some(tid) = self.active.clone() else {
+            return false;
+        };
+        if !self.has_active_composer_draft() {
+            return self.thread_drafts.remove(&tid).is_some();
+        }
+        let prev_ts = self.thread_drafts.get(&tid).map(|d| d.updated_at);
+        let max_other_ts = self
+            .thread_drafts
+            .iter()
+            .filter(|(k, d)| k.as_str() != tid.as_str() && !d.is_empty())
+            .map(|(_, d)| d.updated_at)
+            .max()
+            .unwrap_or(0);
+        let next_ts = now_ms
+            .max(max_other_ts.saturating_add(1))
+            .max(prev_ts.unwrap_or(0));
+        let sidebar_changed = prev_ts.is_none() || prev_ts.unwrap_or(0) <= max_other_ts;
+        self.thread_drafts.insert(
+            tid,
+            ThreadDraft {
+                text: self.draft.clone(),
+                pending_attachments: self.pending_attachments.clone(),
+                composer_fmt: self.composer_fmt.clone(),
+                rich_styles_json: self.rich_styles_json.clone(),
+                reply_to: self.reply_to.clone(),
+                updated_at: next_ts,
+            },
+        );
+        sidebar_changed
+    }
+
+    /// Lưu nháp của hội thoại cũ (nếu có) và nạp nháp riêng của hội thoại mới (hoặc làm mới hoàn toàn).
+    pub fn switch_composer_draft(&mut self, new_tid: &str, now_ms: i64) {
+        if let Some(old_tid) = self.active.clone() {
+            if old_tid == new_tid {
+                return;
+            }
+            if self.has_active_composer_draft() {
+                let updated_at = self
+                    .thread_drafts
+                    .get(&old_tid)
+                    .map(|d| d.updated_at)
+                    .filter(|&ts| ts > 0)
+                    .unwrap_or(now_ms);
+                self.thread_drafts.insert(
+                    old_tid,
+                    ThreadDraft {
+                        text: self.draft.clone(),
+                        pending_attachments: self.pending_attachments.clone(),
+                        composer_fmt: self.composer_fmt.clone(),
+                        rich_styles_json: self.rich_styles_json.clone(),
+                        reply_to: self.reply_to.clone(),
+                        updated_at,
+                    },
+                );
+            } else {
+                self.thread_drafts.remove(&old_tid);
+            }
+        }
+
+        if let Some(saved) = self.thread_drafts.get(new_tid).filter(|d| !d.is_empty()).cloned() {
+            self.draft = saved.text;
+            self.pending_attachments = saved.pending_attachments;
+            self.composer_fmt = saved.composer_fmt;
+            self.rich_styles_json = saved.rich_styles_json;
+            self.reply_to = saved.reply_to;
+        } else {
+            self.thread_drafts.remove(new_tid);
+            self.draft.clear();
+            self.pending_attachments.clear();
+            self.composer_fmt.clear_content();
+            self.rich_styles_json = None;
+            self.reply_to = None;
+        }
+    }
+
+    /// Xoá sạch nháp và đính kèm đang soạn của hội thoại hiện tại (sau khi gửi hoặc rời hội thoại).
+    pub fn clear_active_draft(&mut self) {
+        if let Some(tid) = self.active.as_deref() {
+            self.thread_drafts.remove(tid);
+        }
+        self.draft.clear();
+        self.pending_attachments.clear();
+        self.composer_fmt.clear_content();
+        self.rich_styles_json = None;
+    }
+
+    /// Lưu nền trạng thái mở thanh `Aa` và kiểu chữ mặc định (`B/I/U/S/cỡ/màu`) vào `shell-settings.json`
+    /// để giữ nguyên khi khởi động lại phần mềm (không chặn luồng UI chính).
+    pub fn persist_composer_fmt_prefs(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let prefs = system::window_state::ComposerFmtPrefs {
+            open: self.composer_fmt_open,
+            bold: self.composer_fmt.bold,
+            italic: self.composer_fmt.italic,
+            underline: self.composer_fmt.underline,
+            strike: self.composer_fmt.strike,
+            font_size: self.composer_fmt.font_size,
+            color: self.composer_fmt.color.clone().filter(|c| !c.is_empty()),
+        };
+        if self.shell_settings.composer_fmt == prefs {
+            return;
+        }
+        self.shell_settings.composer_fmt = prefs.clone();
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        crate::app::spawn_bg(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if SAVE_SEQ.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let _ = system::window_state::update_settings(&serde_json::json!({
+                    "composer_fmt": prefs
+                }));
+            })
+            .await;
+        });
     }
 
     pub fn unread_total(&self) -> i64 {
@@ -837,10 +1357,12 @@ impl AppStore {
 
     pub fn close_overlay_modals(&mut self) {
         self.close_popovers();
+        self.unread_peek_open = false;
         self.sticker_open = false;
         self.lightbox = None;
         self.forward_for = None;
         self.forward_batch = None;
+        self.forward_media = None;
         self.react_detail = None;
         self.msg_detail = None;
         self.person_card = None;
@@ -848,10 +1370,13 @@ impl AppStore {
         self.group_popup_settings = false;
         self.group_popup_members = false;
         self.group_call_invite_open = false;
+        self.send_card_open = false;
         self.group_call_pick_open = false;
         self.create_group_open = false;
         self.invite_group_open = false;
         self.poll_modal_open = false;
+        self.reminder_modal_open = false;
+        self.todo_modal_open = false;
         self.poll_detail_modal = None;
         self.reminder_detail = None;
         self.sticker_preview_pack = None;
@@ -865,6 +1390,7 @@ impl AppStore {
         self.contact_manager_open = None;
         self.logout_confirm = false;
         self.profile_modal_open = false;
+        self.label_manager_open = false;
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {
@@ -1074,4 +1600,185 @@ pub fn build_lightbox_gallery(
         items.len().saturating_sub(1)
     };
     (items, index)
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn switching_threads_isolates_text_and_pending_images() {
+        let mut s = AppStore::new();
+        s.active = Some("g_ios".to_string());
+        s.draft = "NQTAM TEST - ở group chat change IOS".to_string();
+        s.pending_attachments.push(PendingAttachment {
+            path: "/tmp/pasted.png".to_string(),
+            name: "pasted.png".to_string(),
+            preview_url: "/tmp/pasted.png".to_string(),
+            is_image: true,
+        });
+        assert!(s.sync_active_draft(1000));
+        // Tiếp tục gõ khi đã là nháp mới nhất -> không cần notify lại sidebar trên từng phím.
+        s.draft.push('!');
+        assert!(!s.sync_active_draft(1005));
+
+        // Chuyển sang nhóm khác -> ô nhập phải mới hoàn toàn.
+        s.switch_composer_draft("g_music", 1010);
+        s.active = Some("g_music".to_string());
+        assert!(s.draft.is_empty());
+        assert!(s.pending_attachments.is_empty());
+        assert!(s.reply_to.is_none());
+
+        // Quay lại nhóm cũ -> khôi phục nguyên văn bản và ảnh đã dán dở.
+        s.switch_composer_draft("g_ios", 1020);
+        s.active = Some("g_ios".to_string());
+        assert_eq!(s.draft, "NQTAM TEST - ở group chat change IOS!");
+        assert_eq!(s.pending_attachments.len(), 1);
+        assert_eq!(s.pending_attachments[0].name, "pasted.png");
+
+        // Xoá nháp khi gửi -> biến mất khỏi thread_drafts.
+        s.clear_active_draft();
+        assert!(!s.thread_drafts.contains_key("g_ios"));
+        assert!(s.draft.is_empty());
+        assert!(s.pending_attachments.is_empty());
+    }
+
+    #[test]
+    fn whitespace_only_draft_does_not_stick() {
+        let mut s = AppStore::new();
+        s.active = Some("g1".to_string());
+        s.draft = "   \n\t ".to_string();
+        assert!(!s.sync_active_draft(500));
+        assert!(!s.thread_drafts.contains_key("g1"));
+    }
+
+    #[test]
+    fn group_send_lock_blocks_regular_members_but_allows_admins() {
+        let mut s = AppStore::new();
+        s.my_uid = "u_member".to_string();
+        s.active = Some("group/100".to_string());
+        s.threads.push(api::Thread {
+            id: "group/100".to_string(),
+            group: true,
+            ..Default::default()
+        });
+
+        let mut gi = api::GroupInfo {
+            id: "100".to_string(),
+            creator_id: "u_owner".to_string(),
+            admin_ids: vec!["u_deputy".to_string()],
+            ..Default::default()
+        };
+        gi.settings.lock_send_msg = false;
+        s.set_group_info(gi.clone());
+        assert!(!s.is_active_group_send_locked());
+
+        // Bật lockSendMsg -> thành viên thường bị khoá gửi tin nhắn.
+        gi.settings.lock_send_msg = true;
+        s.set_group_info(gi.clone());
+        assert!(s.is_active_group_send_locked());
+
+        // Trưởng nhóm vẫn được gửi tin nhắn.
+        s.my_uid = "u_owner".to_string();
+        assert!(!s.is_active_group_send_locked());
+
+        // Phó nhóm vẫn được gửi tin nhắn.
+        s.my_uid = "u_deputy".to_string();
+        assert!(!s.is_active_group_send_locked());
+
+        // Thành viên có cờ admin=true trong members vẫn được gửi.
+        s.my_uid = "u_mod".to_string();
+        assert!(s.is_active_group_send_locked());
+        gi.members.push(api::GroupMember {
+            uid: "u_mod".to_string(),
+            admin: true,
+            ..Default::default()
+        });
+        s.set_group_info(gi);
+        assert!(!s.is_active_group_send_locked());
+    }
+
+    #[test]
+    fn peek_bubble_lifecycle_handles_promote_revive_hover_and_gen_guard() {
+        let mut s = AppStore::new();
+        s.desktop_sidebar_collapsed = true;
+        s.shell_settings.sidebar_bubble_ttl_ms = 3000;
+
+        // Đẩy 4 hội thoại khác nhau -> giữ đúng 4 bubble theo thứ tự mới nhất trước.
+        for i in 1..=4 {
+            assert!(
+                s.push_or_promote_peek_bubble(
+                    format!("t{i}"),
+                    format!("User {i}"),
+                    String::new(),
+                    format!("msg {i}"),
+                    1,
+                ) > 0
+            );
+        }
+        assert_eq!(s.collapsed_peek_bubbles.len(), 4);
+        assert_eq!(s.collapsed_peek_bubbles[0].thread_id, "t4");
+
+        // Đánh dấu t4 đang exiting -> trả về anim_gen mới; tin mới tới phải hồi sinh với entering=true.
+        let gen_before = s.collapsed_peek_bubbles[0].anim_gen;
+        let exiting_gen = s.mark_peek_bubble_exiting("t4").expect("mark exiting");
+        assert!(exiting_gen > gen_before);
+        assert!(s.collapsed_peek_bubbles[0].exiting);
+
+        let revived_gen = s.push_or_promote_peek_bubble(
+            "t4".into(),
+            "User 4".into(),
+            String::new(),
+            "revived".into(),
+            2,
+        );
+        assert!(revived_gen > exiting_gen);
+        assert!(!s.collapsed_peek_bubbles[0].exiting);
+        assert!(s.collapsed_peek_bubbles[0].entering);
+        assert_eq!(s.collapsed_peek_bubbles[0].anim_gen, revived_gen);
+
+        // Dismiss với generation cũ (từ timer cũ) phải bị từ chối.
+        assert!(!s.dismiss_exiting_peek_bubble("t4", exiting_gen, true));
+        assert_eq!(s.collapsed_peek_bubbles.len(), 4);
+
+        // Hover bubble cuối (t1) và đẩy t5 -> t1 bị đẩy khỏi stack phải tự giải phóng peek_hover_paused (không kẹt timer).
+        s.set_peek_bubble_hover("t1", true);
+        assert!(s.peek_hover_paused);
+        let _ = s.push_or_promote_peek_bubble(
+            "t5".into(),
+            "User 5".into(),
+            String::new(),
+            "msg 5".into(),
+            1,
+        );
+        assert_eq!(s.collapsed_peek_bubbles.len(), 4);
+        assert!(!s.collapsed_peek_bubbles.iter().any(|b| b.thread_id == "t1"));
+        assert!(s.peek_hovered_tid.is_none());
+        assert!(!s.peek_hover_paused);
+        assert_eq!(s.droplet_absorb_gen, 1);
+
+        // Dismiss đúng generation khi đang exiting -> gỡ thành công và tăng droplet_absorb_gen.
+        let t5_exit_gen = s.mark_peek_bubble_exiting("t5").expect("mark t5 exiting");
+        assert!(
+            s.pending_liquid_cues
+                .iter()
+                .any(|c| c.kind == LiquidBridgeKind::Split)
+        );
+        assert!(
+            s.pending_liquid_cues
+                .iter()
+                .any(|c| c.kind == LiquidBridgeKind::Join)
+        );
+        assert!(s.dismiss_exiting_peek_bubble("t5", t5_exit_gen, true));
+        assert_eq!(s.collapsed_peek_bubbles.len(), 3);
+        assert_eq!(s.droplet_absorb_gen, 2);
+
+        // reset_account_session_state phải xoá sạch trạng thái peek và hàng đợi cầu liquid.
+        s.reset_account_session_state();
+        assert!(s.collapsed_peek_bubbles.is_empty());
+        assert!(s.pending_liquid_cues.is_empty());
+        assert!(s.peek_hovered_tid.is_none());
+        assert!(!s.peek_timer_running);
+        assert!(!s.unread_peek_open);
+    }
 }

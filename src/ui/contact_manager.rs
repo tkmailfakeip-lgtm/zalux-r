@@ -93,6 +93,7 @@ pub struct ContactManagerModalView {
     cancel_flag: Option<Arc<AtomicBool>>,
     list_state: ListState,
     last_list_len: usize,
+    last_search_query: String,
     _subs: Vec<Subscription>,
 }
 
@@ -108,10 +109,16 @@ impl ContactManagerModalView {
         });
 
         let mut subs = Vec::new();
-        subs.push(cx.observe(&store, |this, store, cx| {
+        subs.push(cx.observe_in(&store, window, |this, store, window, cx| {
             let mode = store.read(cx).contact_manager_open;
             if mode != this.was_mode {
                 this.was_mode = mode;
+                this.last_search_query.clear();
+                this.search_input.update(cx, |inp, cx| {
+                    if !inp.value().is_empty() {
+                        inp.set_value("", window, cx);
+                    }
+                });
                 if let Some(m) = mode {
                     this.selected.clear();
                     this.pending_confirm = None;
@@ -137,6 +144,13 @@ impl ContactManagerModalView {
                 }
             },
         ));
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
@@ -155,6 +169,7 @@ impl ContactManagerModalView {
             cancel_flag: None,
             list_state: ListState::new(0, ListAlignment::Top, px(640.0)),
             last_list_len: 0,
+            last_search_query: String::new(),
             _subs: subs,
         }
     }
@@ -344,10 +359,11 @@ impl ContactManagerModalView {
                 if q.is_empty() {
                     return true;
                 }
-                r.name.to_lowercase().contains(&q)
+                let q_fold = crate::ui::sidebar::fold_vi_search(&q);
+                crate::ui::sidebar::fold_vi_search(&r.name).contains(&q_fold)
                     || r.label_names
                         .iter()
-                        .any(|(lbl, _)| lbl.to_lowercase().contains(&q))
+                        .any(|(lbl, _)| crate::ui::sidebar::fold_vi_search(lbl).contains(&q_fold))
             })
             .cloned()
             .collect();

@@ -31,6 +31,72 @@ pub struct PendingAttachment {
     pub is_image: bool,
 }
 
+/// Mục ảnh/video/tệp/link được mở hộp thoại Chuyển tiếp trực tiếp từ Info Panel hoặc Lightbox
+/// (kể cả khi tin nhắn gốc đã cuộn ra ngoài cửa sổ `s.messages` trong RAM).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForwardMediaTarget {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub cli_id: String,
+    pub url: String,
+    pub title: String,
+    pub is_link: bool,
+}
+
+/// Một bong bóng thông báo tin nhắn mới bay nổi cạnh giọt nước khi đang thu gọn Sidebar desktop (#31).
+#[derive(Clone, Debug)]
+pub struct CollapsedPeekBubble {
+    pub thread_id: String,
+    pub name: String,
+    pub avatar: String,
+    pub preview: String,
+    pub unread_delta: u32,
+    pub slot_from: usize,
+    pub slot_to: usize,
+    pub anim_gen: u64,
+    pub timer_gen: u64,
+    pub entering: bool,
+    pub promoted: bool,
+    pub exiting: bool,
+    pub expires_at: std::time::Instant,
+}
+
+/// Loại hiệu ứng cầu chất lỏng Metaball giữa giọt nước và bubble tin mới.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiquidBridgeKind {
+    /// Tách bubble mới ra khỏi giọt nước (250ms, eo thắt mỏng dần rồi đứt).
+    Split,
+    /// Hút bubble đang đóng quay trở về nhập vào giọt nước (280ms, eo thắt dày dần lên).
+    Join,
+}
+
+/// Sự kiện kích hoạt cầu chất lỏng Metaball kèm vị trí slot tại thời điểm phát sinh.
+#[derive(Clone, Copy, Debug)]
+pub struct LiquidBridgeCue {
+    pub seq: u64,
+    pub kind: LiquidBridgeKind,
+    pub slot_idx: usize,
+    pub stack_len: usize,
+}
+
+/// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).
+#[derive(Clone, Debug, Default)]
+pub struct ThreadDraft {
+    pub text: String,
+    pub pending_attachments: Vec<PendingAttachment>,
+    pub composer_fmt: ComposerFmt,
+    pub rich_styles_json: Option<Value>,
+    pub reply_to: Option<api::Message>,
+    /// Dấu thời gian chỉnh sửa bản nháp gần nhất (ms) để đẩy hội thoại đang thao tác dở lên đầu danh sách.
+    pub updated_at: i64,
+}
+
+impl ThreadDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.pending_attachments.is_empty()
+    }
+}
+
 /// Tập thuộc tính định dạng ký tự dùng cho từng vùng chọn (`RichSpan`) hoặc kiểu đang gõ.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RichTextStyle {

@@ -164,7 +164,7 @@ fn resolve_hydrated_rich(
     (rich.clone(), RichLoad::Pending)
 }
 
-fn ensure_greeting_stickers(store: &Entity<AppStore>, cat_id: i64, cx: &mut App) -> Vec<api::StickerHit> {
+pub fn ensure_greeting_stickers(store: &Entity<AppStore>, cat_id: i64, cx: &mut App) -> Vec<api::StickerHit> {
     let mut out = Vec::new();
     let (need_hello, need_pack) = {
         if let Ok(g) = greeting_cache().read() {
@@ -294,8 +294,42 @@ pub fn open_rich_link(
 }
 
 // ---------------------------------------------------------------------------
-// Public entry point: render_rich_card
+// Public entry point: render_rich_card & hydrated lookup
 // ---------------------------------------------------------------------------
+
+pub fn rich_msg_seed(msg: &api::Message, rich: &RichMessage) -> u64 {
+    seed_hash(&format!("{}-{}-{}", msg.id, msg.ts, rich.title))
+}
+
+/// Đọc nhanh bản `RichMessage` đã hydrate từ cache (không kích mạng) để `chat.rs`/`rows.rs`
+/// nhận diện thẻ tạo nhóm / thông báo nhóm ZInstant ngay sau khi hydrate xong.
+pub fn peek_hydrated_rich_for_msg(msg: &api::Message, rich: &RichMessage) -> Option<RichMessage> {
+    let url = rich.data_url.trim();
+    if url.is_empty() || rich.source == RichSource::ZinstantHtml {
+        return Some(rich.clone());
+    }
+    let cache_key = format!("{url}#{:x}", rich_msg_seed(msg, rich));
+    hydrate_cache()
+        .read()
+        .ok()?
+        .map
+        .get(&cache_key)?
+        .as_ref()
+        .ok()
+        .cloned()
+}
+
+/// Lấy bản `RichMessage` đã hydrate (và kích tải nền nếu chưa có trong cache) trước khi
+/// quyết định bọc bubble chat hay render dạng thông báo/thẻ hệ thống căn giữa.
+pub fn resolve_rich_for_msg(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    rich: &RichMessage,
+    cx: &mut App,
+) -> (RichMessage, bool) {
+    let (view, load) = resolve_hydrated_rich(store, rich, rich_msg_seed(msg, rich), cx);
+    (view, load == RichLoad::Pending)
+}
 
 /// Dựng thẻ OA / ZInstant / Greeting Ecard thuần GPUI từ `zalo_app::rich::RichMessage`.
 pub fn render_rich_card(
@@ -307,7 +341,7 @@ pub fn render_rich_card(
     cx: &mut App,
 ) -> AnyElement {
     let lang = store.read(cx).lang();
-    let msg_seed = seed_hash(&format!("{}-{}-{}", msg.id, msg.ts, rich.title));
+    let msg_seed = rich_msg_seed(msg, rich);
     let (view, load) = resolve_hydrated_rich(store, rich, msg_seed, cx);
 
     if let Some(greeting) = view.greeting.as_ref() {

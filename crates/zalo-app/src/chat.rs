@@ -16,7 +16,14 @@ impl AppCore {
     /// `group/`). Id nhóm thật có thể toàn chữ số nên heuristic
     /// `is_group_thread` không đủ; fallback heuristic cho id kiểu cũ.
     pub(crate) fn is_group(&self, thread_id: &str) -> bool {
-        is_group_thread(thread_id) || self.db.group_ids().contains(thread_id)
+        let clean = normalize_group_id(thread_id);
+        if is_group_thread(thread_id) {
+            return true;
+        }
+        let gids = self.db.group_ids();
+        gids.contains(thread_id)
+            || gids.contains(&clean)
+            || self.db.conversation_type(&clean).as_deref() == Some("group")
     }
 
     pub async fn threads(&self) -> Result<Vec<Value>, String> {
@@ -453,19 +460,19 @@ impl AppCore {
                 })
                 .collect();
             g_list.sort_by(|a, b| b.0.cmp(&a.0));
-            g_list.truncate(5);
+            g_list.truncate(10);
             if !g_list.is_empty() {
                 let mut set = tokio::task::JoinSet::new();
                 for (_, gid) in g_list {
                     self.mark_group_hist(&gid);
                     let core = self.clone();
                     set.spawn(async move {
-                        let ok = core.sync_group_history_catchup(&gid, 40).await.is_some();
+                        let ok = core.sync_group_history_catchup(&gid, 100).await.is_some();
                         (gid, ok)
                     });
                 }
                 let mut completed_gids = Vec::new();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
                     while let Some(joined) = set.join_next().await {
                         if let Ok((done_gid, true)) = joined {
                             completed_gids.push(done_gid);
@@ -803,43 +810,19 @@ impl AppCore {
         // Hợp nhất tên gợi nhớ (alias) người dùng đã đặt (`GET /api/alias/list/v2`, 12205).
         // Giữ bản alias gần nhất theo `(session_gen, me_uid)` nếu API alias tạm lỗi để tên gợi nhớ không bị nháy
         // về tên gốc trên hàng loạt thẻ hội thoại.
-        static ALIAS_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)>,
-        > = std::sync::OnceLock::new();
-        let alias_key = (guard.session_gen, me_uid.clone());
         let aliases_map = match self.get_aliases().await {
             Ok(m) => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
-                let lock = ALIAS_CACHE.get_or_init(|| {
-                    std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
-                });
-                if let Ok(mut g) = lock.lock() {
-                    *g = (alias_key, m.clone());
-                }
-                if let Ok(js) = serde_json::to_string(&m) {
-                    self.db.set_setting("user_aliases", &js);
-                }
+                self.replace_alias_cache(&m);
                 m
             }
             Err(_) => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
-                let lock = ALIAS_CACHE.get_or_init(|| {
-                    std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
-                });
-                lock.lock()
-                    .ok()
-                    .filter(|g| g.0 == alias_key && !g.1.is_empty())
-                    .map(|g| g.1.clone())
-                    .or_else(|| {
-                        self.db
-                            .setting("user_aliases")
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                    })
-                    .unwrap_or_default()
+                self.cached_aliases_for_session()
             }
         };
         if !aliases_map.is_empty() {
@@ -862,13 +845,21 @@ impl AppCore {
             .filter(|id| !id.is_empty())
             .collect();
         let sender_meta = self.db.latest_sender_meta_batch(&meta_ids, &names);
+        let my_msg_threads = self.db.threads_with_my_messages();
         for t in out.iter_mut() {
             let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let mut has_my_msg = my_msg_threads.contains(id);
             if let Some((mine, sender)) = sender_meta.get(id) {
                 t["lastMine"] = json!(*mine);
+                if *mine {
+                    has_my_msg = true;
+                }
                 if !sender.is_empty() {
                     t["lastSender"] = json!(sender);
                 }
+            }
+            if has_my_msg {
+                t["hasMyMsg"] = json!(true);
             }
         }
         self.db.shrink_memory();
@@ -1032,7 +1023,22 @@ impl AppCore {
                     None => {
                         let ids = deleted_ids_from_content(&content);
                         if !ids.is_empty() {
-                            core_bg.db.delete_messages_by_ids(&ids);
+                            let (_, touched_tids) =
+                                core_bg.db.delete_messages_by_ids_with_threads(&ids);
+                            let mut notify_tids = touched_tids;
+                            if !notify_tids.iter().any(|t| t == &tid_bg) {
+                                notify_tids.push(tid_bg.clone());
+                            }
+                            for dtid in notify_tids {
+                                core_bg.emit(
+                                    "chat-event",
+                                    json!({
+                                        "type": "delete",
+                                        "thread_id": dtid,
+                                        "ids": ids,
+                                    }),
+                                );
+                            }
                             touched = true;
                         }
                         continue;
@@ -1352,6 +1358,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&inner, "Gửi tin nhắn")?;
 
         // Lưu msgId server trả về (hỗ trợ cả string lẫn number, cả /data/msgId lẫn /msgId) + clientId.
         let sent_msg_id = inner
@@ -2060,9 +2067,8 @@ impl AppCore {
             .map_err(|e| e.to_string())
     }
 
-    /// Thu hồi tin đã gửi (A5 thật, shape zca). 1-1: `/api/message/undo`;
-    /// nhóm: `/api/group/undomsg` (chưa có nhóm để thử). Đã verify live thread
-    /// user (`error_code 0`); kênh OA trả `211` đúng bản chất.
+    /// Thu hồi tin đã gửi (1-1: `/api/message/undo`; nhóm: `/api/group/undomsg`).
+    /// Kênh OA trả mã `211` theo đặc tả máy chủ.
     pub async fn recall_message(
         &self,
         thread_id: &str,
@@ -2105,9 +2111,8 @@ impl AppCore {
             .map_err(|e| e.to_string())
     }
 
-    /// Xoá tin (A5 thật). Quy tắc như zca: 1-1 chỉ xoá một phía (`onlyMe=1`,
-    /// xoá hai phía trong chat riêng server không cho — dùng thu hồi);
-    /// group theo `for_me`. `uid_from` rỗng → lấy uid phiên hiện tại.
+    /// Xoá tin nhắn phía tôi (1-1 luôn dùng `onlyMe=1`; nhóm theo `for_me`).
+    /// `uid_from` rỗng thì lấy uid của phiên hiện tại.
     pub async fn delete_message(
         &self,
         thread_id: &str,
@@ -2116,7 +2121,8 @@ impl AppCore {
         uid_from: &str,
         for_me: bool,
     ) -> Result<Value, String> {
-        if thread_id.is_empty() {
+        let eff_tid = normalize_group_id(thread_id);
+        if eff_tid.is_empty() {
             return Err("thiếu tham số threadId".to_string());
         }
         if msg_id.is_empty() {
@@ -2135,31 +2141,34 @@ impl AppCore {
         } else {
             uid_from.to_string()
         };
-        let only_me = if self.is_group(thread_id) {
-            for_me
-        } else {
-            true
-        };
+        let is_grp = self.is_group(thread_id) || self.is_group(&eff_tid);
+        let only_me = if is_grp { for_me } else { true };
         let mut payload = json!({
             "cliMsgId": now_millis(),
             "msgs": [{ "cliMsgId": num_or_str(cli_msg_id), "globalMsgId": num_or_str(msg_id),
-                        "ownerId": owner, "destId": thread_id }],
+                        "ownerId": owner, "destId": eff_tid }],
             "onlyMe": if only_me { 1 } else { 0 },
         });
         let smap = self.service_map_value();
-        let (host, path) = if self.is_group(thread_id) {
-            payload["grid"] = json!(thread_id);
+        let (host, path) = if is_grp {
+            payload["grid"] = json!(eff_tid);
             let host = zalo_core::api::resolve_host(&smap, &["group"])
                 .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
             (host, "/api/group/deletemsg")
         } else {
-            payload["toid"] = json!(thread_id);
+            payload["toid"] = json!(eff_tid);
             payload["imei"] = json!(imei);
             let host = zalo_core::api::resolve_host(&smap, &["chat", "chat4"])
                 .unwrap_or_else(|| "https://tt-chat4-wpa.chat.zalo.me".to_string());
             (host, "/api/message/delete")
         };
-        let res = zalo_core::api::pc_post(
+        // Đánh dấu `trashed = 1` TRƯỚC khi gửi request để nếu echo `chat.delete` từ WS về
+        // trước/song song phản hồi HTTP, bản ghi trong Thùng rác vẫn được bảo toàn không bị xoá cứng.
+        let pre_trashed = self
+            .db
+            .set_message_trashed(&eff_tid, msg_id, cli_msg_id, 0, true)
+            .unwrap_or(0);
+        let res = match zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
             &host,
@@ -2168,11 +2177,21 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string())?;
-        // Xoá ngay trong SQLite + ghi tombstone `deleted_msg_ids` để đồng bộ mọi nơi
-        // và chặn `get-last-msgs` hồi sinh lại tin vừa xoá.
-        self.db
-            .delete_messages_by_ids(&[msg_id.to_string(), cli_msg_id.to_string()]);
+        .map_err(|e| e.to_string())
+        .and_then(|v| {
+            check_zalo_ec(&v, "Xoá tin nhắn")?;
+            Ok(v)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                if pre_trashed > 0 {
+                    let _ = self
+                        .db
+                        .set_message_trashed(&eff_tid, msg_id, cli_msg_id, 0, false);
+                }
+                return Err(e);
+            }
+        };
         Ok(res)
     }
 
@@ -2195,6 +2214,86 @@ impl AppCore {
     ) -> Result<Vec<Value>, String> {
         self.db
             .filter_messages_global(mode, own_uid, own_name, limit)
+    }
+
+    /// Gửi danh thiếp (`msgType = 6`, `msgInfo = {contactUid, qrCodeUrl}`) của một người bạn vào hội thoại.
+    /// Lấy `qrCodeUrl` qua `POST /api/friend/mget-qr`, rồi gửi bằng `/api/message/forward`
+    /// (1-1) hoặc `/api/group/forward` (nhóm). Chỉ đính kèm `phone` khi người dùng chủ động bật tuỳ
+    /// chọn gửi kèm SĐT (và SĐT đó là thông tin Zalo đã hiển thị cho người gửi).
+    pub async fn send_contact_card(
+        &self,
+        thread_id: &str,
+        contact_uid: &str,
+        phone: Option<&str>,
+    ) -> Result<Value, String> {
+        let thread_id = thread_id.trim();
+        let contact_uid = contact_uid.trim();
+        if thread_id.is_empty() || contact_uid.is_empty() {
+            return Err("thiếu hội thoại nhận hoặc người cần gửi danh thiếp".to_string());
+        }
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let imei = ctx.imei.clone().unwrap_or_default();
+
+        let friend_host = zalo_core::api::resolve_host(&self.service_map_value(), &["friend"])
+            .unwrap_or_else(|| "https://tt-friend-wpa.chat.zalo.me".to_string());
+        let qr_resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &friend_host,
+            "/api/friend/mget-qr",
+            &json!({ "fids": [contact_uid] }),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&qr_resp, "Lấy mã QR danh thiếp")?;
+        let qr_url = extract_card_qr_url(&qr_resp, contact_uid)
+            .ok_or_else(|| "Không lấy được mã QR của người này".to_string())?;
+
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
+            .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
+        let msg_info = build_contact_card_msg_info(contact_uid, &qr_url, phone);
+        let client_id = now_millis();
+        let (path, payload) = if self.is_group(thread_id) {
+            (
+                "/api/group/forward",
+                json!({
+                    "grid": thread_id,
+                    "clientId": client_id,
+                    "ttl": 0,
+                    "visibility": 0,
+                    "msgType": 6,
+                    "msgInfo": msg_info,
+                }),
+            )
+        } else {
+            (
+                "/api/message/forward",
+                json!({
+                    "toId": thread_id,
+                    "imei": imei,
+                    "clientId": client_id,
+                    "ttl": 0,
+                    "msgType": 6,
+                    "msgInfo": msg_info,
+                }),
+            )
+        };
+        let resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            path,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Gửi danh thiếp")?;
+        Ok(resp)
     }
 
     /// Chuyển tiếp tin nhắn & Lưu vào Cloud của tôi:
@@ -2356,18 +2455,21 @@ impl AppCore {
         Ok(last_resp)
     }
 
-    /// Chuyển tiếp trực tiếp 1 tin nhắn gốc từ SQLite sang Cloud (`My Documents`) theo `msg_id`/`cli_msg_id`
-    /// bằng đúng API `/api/message/forward` (giữ nguyên preview ảnh/video/file như chuột phải ở chat).
-    pub async fn forward_message_by_id_to_cloud(
+    /// Chuyển tiếp 1 tin nhắn gốc từ SQLite theo `msg_id`/`cli_msg_id` tới danh sách hội thoại đích.
+    pub async fn forward_message_by_id(
         &self,
         thread_id: &str,
         msg_id: &str,
         cli_msg_id: &str,
-        cloud_id: &str,
+        targets: &[String],
     ) -> Result<Value, String> {
-        let target = cloud_id.trim();
-        if target.is_empty() {
-            return Err("chưa xác định được ID Cloud / My Documents".to_string());
+        let clean_targets: Vec<String> = targets
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if clean_targets.is_empty() {
+            return Err("chưa chọn hội thoại đích để chuyển tiếp".to_string());
         }
         let Some((msg_type, text, content)) =
             self.db.find_message_raw_by_id(thread_id, msg_id, cli_msg_id)
@@ -2384,7 +2486,24 @@ impl AppCore {
         } else {
             msg_type.as_str()
         };
-        self.forward_message(thread_id, &payload, &[target.to_string()], eff_type, None)
+        self.forward_message(thread_id, &payload, &clean_targets, eff_type, None)
+            .await
+    }
+
+    /// Chuyển tiếp trực tiếp 1 tin nhắn gốc từ SQLite sang Cloud (`My Documents`) theo `msg_id`/`cli_msg_id`
+    /// bằng đúng API `/api/message/forward` (giữ nguyên preview ảnh/video/file như chuột phải ở chat).
+    pub async fn forward_message_by_id_to_cloud(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        cloud_id: &str,
+    ) -> Result<Value, String> {
+        let target = cloud_id.trim();
+        if target.is_empty() {
+            return Err("chưa xác định được ID Cloud / My Documents".to_string());
+        }
+        self.forward_message_by_id(thread_id, msg_id, cli_msg_id, &[target.to_string()])
             .await
     }
 
@@ -2971,6 +3090,21 @@ impl AppCore {
     ) -> Result<usize, String> {
         self.db
             .set_message_trashed(thread_id, msg_id, cli_msg_id, ts, trashed)
+    }
+
+    pub fn permanently_delete_trashed_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        ts: i64,
+    ) -> Result<usize, String> {
+        self.db
+            .permanently_delete_trashed_message(thread_id, msg_id, cli_msg_id, ts)
+    }
+
+    pub fn clear_all_trashed_messages(&self) -> Result<usize, String> {
+        self.db.clear_all_trashed_messages()
     }
 
     pub fn hidden_or_trashed_messages(&self, limit: usize) -> Vec<Value> {
@@ -3700,7 +3834,78 @@ impl AppCore {
         r
     }
 
+    fn alias_cache_slot() -> &'static std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)> {
+        static ALIAS_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)>,
+        > = std::sync::OnceLock::new();
+        ALIAS_CACHE.get_or_init(|| {
+            std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
+        })
+    }
+
+    fn alias_cache_key(&self) -> (u64, String) {
+        let guard = self.session_guard();
+        (guard.session_gen, guard.uid)
+    }
+
+    pub(crate) fn replace_alias_cache(&self, map: &std::collections::HashMap<String, String>) {
+        let key = self.alias_cache_key();
+        if let Ok(mut g) = Self::alias_cache_slot().lock() {
+            *g = (key, map.clone());
+        }
+        if let Ok(js) = serde_json::to_string(map) {
+            self.db.set_setting("user_aliases", &js);
+        }
+    }
+
+    pub(crate) fn cached_aliases_for_session(&self) -> std::collections::HashMap<String, String> {
+        let key = self.alias_cache_key();
+        Self::alias_cache_slot()
+            .lock()
+            .ok()
+            .filter(|g| g.0 == key && !g.1.is_empty())
+            .map(|g| g.1.clone())
+            .or_else(|| {
+                self.db
+                    .setting("user_aliases")
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn update_alias_cache_entry(&self, user_id: &str, alias: &str) {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let key = self.alias_cache_key();
+        let clean = alias.trim();
+        let serialized = {
+            let Ok(mut g) = Self::alias_cache_slot().lock() else {
+                return;
+            };
+            if g.0 != key {
+                let loaded: std::collections::HashMap<String, String> = self
+                    .db
+                    .setting("user_aliases")
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                *g = (key, loaded);
+            }
+            if clean.is_empty() {
+                g.1.remove(uid);
+            } else {
+                g.1.insert(uid.to_string(), clean.to_string());
+            }
+            serde_json::to_string(&g.1).ok()
+        };
+        if let Some(js) = serialized {
+            self.db.set_setting("user_aliases", &js);
+        }
+    }
+
     /// Danh sách tên gợi nhớ đã đặt cho bạn bè (`GET {alias}/api/alias/list/v2`, 12205).
+    /// Phân trang đầy đủ (`page 1..=20`, mỗi trang 200) và kiểm tra `error_code` để không xoá nhầm cache khi API lỗi.
     pub async fn get_aliases(&self) -> Result<std::collections::HashMap<String, String>, String> {
         let parts = self.session_parts()?;
         let mut ctx: Context = parts.ctx;
@@ -3708,26 +3913,44 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["alias"])
             .unwrap_or_else(|| "https://alias-wpa.chat.zalo.me".to_string());
-        let v = zalo_core::api::pc_get_with_cookies(
-            &ctx,
-            &parts.secret,
-            &host,
-            "/api/alias/list/v2",
-            &json!({ "page": 1, "count": 200, "src": -1, "imei": parts.imei }),
-            Some(&parts.cookies),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
         let mut map = std::collections::HashMap::new();
-        let items = v
-            .pointer("/data/items")
-            .or_else(|| v.get("items"))
-            .and_then(Value::as_array);
-        if let Some(arr) = items {
+        const PAGE_SIZE: usize = 200;
+        const MAX_PAGES: u32 = 20;
+        for page in 1..=MAX_PAGES {
+            let v = match zalo_core::api::pc_get_with_cookies(
+                &ctx,
+                &parts.secret,
+                &host,
+                "/api/alias/list/v2",
+                &json!({ "page": page, "count": PAGE_SIZE, "src": -1, "imei": parts.imei }),
+                Some(&parts.cookies),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) if page == 1 => return Err(e.to_string()),
+                Err(_) => break,
+            };
+            if let Err(e) = check_zalo_ec(&v, "Tải tên gợi nhớ") {
+                if page == 1 {
+                    return Err(e);
+                }
+                break;
+            }
+            let items = v
+                .pointer("/data/items")
+                .or_else(|| v.get("items"))
+                .and_then(Value::as_array);
+            let Some(arr) = items else {
+                break;
+            };
+            let before = map.len();
             for item in arr {
                 let uid = item
                     .get("userId")
                     .or_else(|| item.get("friendId"))
+                    .or_else(|| item.get("uid"))
+                    .or_else(|| item.get("id"))
                     .map(|x| match x {
                         Value::String(s) => s.trim().to_string(),
                         Value::Number(n) => n.to_string(),
@@ -3744,6 +3967,9 @@ impl AppCore {
                     map.insert(uid, alias);
                 }
             }
+            if arr.len() < PAGE_SIZE || map.len() == before {
+                break;
+            }
         }
         Ok(map)
     }
@@ -3756,12 +3982,16 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["alias"])
             .unwrap_or_else(|| "https://alias-wpa.chat.zalo.me".to_string());
-        let (path, payload) = if alias.trim().is_empty() {
-            ("/api/alias/remove", json!({ "friendId": user_id }))
+        let clean = alias.trim();
+        let (path, payload) = if clean.is_empty() {
+            (
+                "/api/alias/remove",
+                json!({ "friendId": user_id, "imei": parts.imei }),
+            )
         } else {
             (
                 "/api/alias/update",
-                json!({ "friendId": user_id, "alias": alias.trim(), "imei": parts.imei }),
+                json!({ "friendId": user_id, "alias": clean, "imei": parts.imei }),
             )
         };
         let resp = zalo_core::api::pc_get_with_cookies(
@@ -3774,6 +4004,8 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Đặt tên gợi nhớ")?;
+        self.update_alias_cache_entry(user_id, clean);
         self.invalidate_friends_cache();
         Ok(resp)
     }
@@ -4281,8 +4513,20 @@ impl AppCore {
             .and_then(Value::as_array)
             .map(|a| a.is_empty())
             .unwrap_or(true);
+        let desc_field_present = raw
+            .pointer("/data/desc")
+            .or_else(|| raw.pointer("/data/gdesc"))
+            .or_else(|| raw.pointer("/data/description"))
+            .or_else(|| raw.pointer(&format!("/data/gridInfoMap/{group_id}/desc")))
+            .or_else(|| raw.pointer(&format!("/data/gridInfoMap/{group_id}/gdesc")))
+            .is_some();
+        let desc_empty = out
+            .get("desc")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
         let mut mg_raw_extra: Option<Value> = None;
-        if mems_empty && !used_getmg {
+        if (mems_empty || (desc_empty && !desc_field_present)) && !used_getmg {
             if let Ok(mg_raw) = fetch_getmg().await {
                 if has_valid_gi(&mg_raw) {
                     let mg_out = normalize_group_info(&mg_raw, &group_id);
@@ -4290,10 +4534,24 @@ impl AppCore {
                         .get("members")
                         .and_then(Value::as_array)
                         .is_some_and(|a| !a.is_empty());
-                    if mg_has_mems || out.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    if (mems_empty && mg_has_mems)
+                        || out.get("name").and_then(Value::as_str).unwrap_or("").is_empty()
+                    {
                         raw = mg_raw;
                         out = mg_out;
                     } else {
+                        // Bổ sung `desc` (và `avatar`/`total` nếu thiếu) từ `getmg-v2` vì `getgi/v2`
+                        // thường bỏ trống mô tả nhóm.
+                        if desc_empty {
+                            if let Some(d) = mg_out
+                                .get("desc")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out["desc"] = json!(d);
+                            }
+                        }
                         // Giữ thêm payload `getmg-v2` để trích `memVerList`/`memberIds`/`adminIds`
                         // cho các nhóm cộng đồng bật `lockViewMember = 1` (như THÔNG TIN BQT-BQL).
                         mg_raw_extra = Some(mg_raw);
@@ -4716,12 +4974,21 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         let uid = ctx.uid.clone().unwrap_or_default();
         let mut out = normalize_own_profile(&raw, &uid);
-        // Best-effort nâng avatar cá nhân sang ảnh gốc nét cao từ `/api/social/profile/avatar`.
+        // Lưu ảnh gốc nét cao từ `/api/social/profile/avatar` vào `full_avatar` (dùng khi bấm phóng to),
+        // giữ nguyên `avatar` vuông đã cắt chuẩn của Zalo (`s240-ava-talk`) để hiển thị đúng khung tròn;
+        // chỉ dùng `full_avatar` làm fallback nếu `me-v2` chưa trả `avatar`.
         if !uid.is_empty() {
             if let Ok(full_av) = self.full_avatar_url(&uid).await {
                 if !full_av.is_empty() {
                     if let Some(obj) = out.as_object_mut() {
-                        obj.insert("avatar".into(), Value::String(full_av));
+                        let has_cropped = obj
+                            .get("avatar")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty() && !s.trim().ends_with("/default"));
+                        if !has_cropped {
+                            obj.insert("avatar".into(), Value::String(full_av.clone()));
+                        }
+                        obj.insert("full_avatar".into(), Value::String(full_av));
                     }
                 }
             }
@@ -4843,6 +5110,16 @@ impl AppCore {
     /// Đổi tên nhóm (`group/updateinfo`). Thành công thì persist registry:
     /// getlg/v3 có thể trả tên cũ tới vài lượt refresh sau.
     pub async fn rename_group(&self, group_id: &str, name: &str) -> Result<Value, String> {
+        self.update_group_info(group_id, name, None).await
+    }
+
+    /// Cập nhật tên và/hoặc mô tả nhóm (`POST /api/group/updateinfo`).
+    pub async fn update_group_info(
+        &self,
+        group_id: &str,
+        name: &str,
+        desc: Option<&str>,
+    ) -> Result<Value, String> {
         let group_id = normalize_group_id(group_id);
         let name = name.trim();
         if group_id.is_empty() || name.is_empty() {
@@ -4854,7 +5131,10 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
-        let payload = json!({ "grid": group_id, "gname": name, "imei": parts.imei });
+        let mut payload = json!({ "grid": group_id, "gname": name, "imei": parts.imei });
+        if let Some(d) = desc {
+            payload["gdesc"] = json!(d.trim());
+        }
         let out = zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
@@ -4865,6 +5145,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&out, "Cập nhật thông tin nhóm")?;
         self.db.remember_group(&group_id, name, "", 0);
         Ok(out)
     }
@@ -5269,15 +5550,36 @@ impl AppCore {
             .get(uid)
             .cloned()
             .ok_or_else(|| "Không tải được hồ sơ người dùng".to_string())?;
-        // Bổ sung thông tin mở rộng (ảnh bìa, tiểu sử, SĐT, ngày sinh) từ profile/extra nếu có.
-        if let Ok(extra) = self.profile_extra(uid).await {
+        // Nếu `uid` truyền vào là `globalId` hoặc chuỗi không thuần số, ưu tiên `uid` chuẩn
+        // đã phân giải trong `prof` trước khi gọi `profile_extra` & `full_avatar_url`.
+        let resolved_uid = prof
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(uid)
+            .to_string();
+        // Gọi song song `profile_extra` và `full_avatar_url` thay vì tuần tự để giảm 50% độ trễ mở thẻ hồ sơ.
+        let (extra_res, full_av_res) = tokio::join!(
+            self.profile_extra(&resolved_uid),
+            self.full_avatar_url(&resolved_uid),
+        );
+        if let Ok(extra) = extra_res {
             merge_profile_extra(&mut prof, &extra);
         }
-        // Best-effort nâng avatar lên độ phân giải gốc (`full_avatar`) để khi mở hồ sơ / click phóng to sắc nét.
-        if let Ok(full_av) = self.full_avatar_url(uid).await {
+        // Lưu ảnh gốc (`full_avatar`) riêng cho Lightbox phóng to, giữ nguyên `avatar` vuông đã cắt
+        // của Zalo (`getprofiles/v2`) cho vòng tròn đại diện; chỉ fallback sang `full_avatar` khi thiếu.
+        if let Ok(full_av) = full_av_res {
             if !full_av.is_empty() {
                 if let Some(obj) = prof.as_object_mut() {
-                    obj.insert("avatar".into(), Value::String(full_av));
+                    let has_cropped = obj
+                        .get("avatar")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty() && !s.trim().ends_with("/default"));
+                    if !has_cropped {
+                        obj.insert("avatar".into(), Value::String(full_av.clone()));
+                    }
+                    obj.insert("full_avatar".into(), Value::String(full_av));
                 }
             }
         }
@@ -5308,8 +5610,12 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         let url = raw
             .pointer("/data/full_avatar")
+            .or_else(|| raw.pointer("/data/fullAvatar"))
+            .or_else(|| raw.pointer("/data/avatar_full"))
             .or_else(|| raw.get("full_avatar"))
+            .or_else(|| raw.get("fullAvatar"))
             .or_else(|| raw.pointer("/data/avatar"))
+            .or_else(|| raw.pointer("/data/url"))
             .and_then(|v| v.as_str())
             .map(clean_media_url)
             .unwrap_or_default();
@@ -5666,6 +5972,15 @@ impl AppCore {
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
+        let mut aliases_map = self.cached_aliases_for_session();
+        if force || aliases_map.is_empty() {
+            if let Ok(fresh) = self.get_aliases().await {
+                if self.check_session_guard(&guard) {
+                    self.replace_alias_cache(&fresh);
+                    aliases_map = fresh;
+                }
+            }
+        }
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         let mut user_ops: Vec<FriendDbEntry> = Vec::with_capacity(raw_friends.len());
@@ -5676,7 +5991,7 @@ impl AppCore {
                 continue;
             }
             let ftype = f.get("type").and_then(Value::as_i64).unwrap_or(0);
-            let name = f
+            let raw_name = f
                 .get("displayName")
                 .or_else(|| f.get("zaloName"))
                 .or_else(|| f.get("username"))
@@ -5684,8 +5999,18 @@ impl AppCore {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&uid)
                 .to_string();
+            let alias = aliases_map
+                .get(&uid)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let name = if !alias.is_empty() {
+                alias.to_string()
+            } else {
+                raw_name.clone()
+            };
             let avatar = clean_media_url(f.get("avatar").and_then(Value::as_str).unwrap_or(""));
-            if is_my_documents_profile(f, &name, &avatar) || friend_is_oa(f, &name, ftype) {
+            if is_my_documents_profile(f, &raw_name, &avatar) || friend_is_oa(f, &raw_name, ftype) {
                 continue;
             }
             let status = f.get("status").and_then(Value::as_str).unwrap_or("");
@@ -5706,6 +6031,12 @@ impl AppCore {
                 f.get("sdob").and_then(Value::as_str).unwrap_or(""),
                 f.get("dob").and_then(Value::as_i64),
             );
+            let phone = f
+                .get("phoneNumber")
+                .or_else(|| f.get("phone"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             user_ops.push(FriendDbEntry {
                 uid: uid.clone(),
                 name: name.clone(),
@@ -5715,12 +6046,14 @@ impl AppCore {
             out.push(json!({
                 "uid": uid,
                 "name": name,
-                "zalo_name": f.get("zaloName").and_then(Value::as_str).unwrap_or(""),
+                "zalo_name": f.get("zaloName").and_then(Value::as_str).unwrap_or(&raw_name),
+                "alias": alias,
                 "avatar": avatar,
                 "status": status,
                 "online": online,
                 "gender": f.get("gender").and_then(Value::as_i64).unwrap_or(0),
                 "sdob": sdob,
+                "phone": phone,
             }));
         }
         if !user_ops.is_empty() {
@@ -5823,6 +6156,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&raw, "Tìm theo số điện thoại")?;
         let data = raw.get("data").unwrap_or(&raw);
         let uid = id_text(data.get("uid").or_else(|| data.get("userId")));
         if uid.is_empty() {
@@ -6096,6 +6430,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&raw, "Tạo nhóm")?;
         let gid = id_text(raw.pointer("/data/groupId").or_else(|| raw.get("groupId")));
         if !gid.is_empty() {
             let gid = normalize_group_id(&gid);
@@ -6595,7 +6930,7 @@ fn normalize_group_info_map(raw: &Value) -> std::collections::HashMap<String, Va
     out
 }
 
-fn clean_media_url(raw: &str) -> String {
+pub(crate) fn clean_media_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.ends_with("/default") {
         String::new()
@@ -6875,6 +7210,29 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let desc = info
+        .get("desc")
+        .or_else(|| info.get("gdesc"))
+        .or_else(|| info.get("description"))
+        .or_else(|| info.get("groupDesc"))
+        .or_else(|| info.get("group_description"))
+        .or_else(|| info.get("subDesc"))
+        .or_else(|| info.get("status"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+        .unwrap_or("")
+        .to_string();
+    if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+        let keys: Vec<&str> = info
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        eprintln!(
+            "[group-info] gid={group_id} name={name:?} desc={desc:?} total={total_dbg} keys={keys:?}",
+            total_dbg = info.get("totalMember").and_then(Value::as_i64).unwrap_or(-1),
+        );
+    }
     let avatar = clean_media_url(
         info.get("avt")
             .or_else(|| info.get("avatar"))
@@ -6937,6 +7295,7 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         "id": group_id,
         "global": global,
         "name": name,
+        "desc": desc,
         "avatar": avatar,
         "total": total,
         "creator": creator,
@@ -7053,8 +7412,8 @@ fn build_friend_thread_row(
     })
 }
 
-/// Số dạng chuỗi của Zalo (globalMsgId/cliMsgId) → giữ số khi parse được để
-/// khớp shape zca (`parseInt`), ngược lại giữ chuỗi gốc.
+/// Số dạng chuỗi của Zalo (`globalMsgId`/`cliMsgId`) → giữ dạng số nguyên khi parse được,
+/// ngược lại giữ chuỗi gốc.
 fn num_or_str(s: &str) -> Value {
     s.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(s.to_string()))
 }
@@ -7841,7 +8200,56 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
     found.unwrap_or_else(|| media_label(msg_type).to_string())
 }
 
+/// Chuẩn hoá số điện thoại đính kèm danh thiếp (tối đa 32 ký tự, chỉ cho phép số và ký tự định dạng SĐT).
+fn sanitize_contact_card_phone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || !(c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
+    }) {
+        return None;
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Dựng chuỗi JSON `msgInfo` gửi danh thiếp (`msgType = 6`), tuỳ chọn đính kèm `phone`.
+fn build_contact_card_msg_info(contact_uid: &str, qr_url: &str, phone: Option<&str>) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("contactUid".into(), json!(contact_uid));
+    obj.insert("qrCodeUrl".into(), json!(qr_url));
+    if let Some(p) = phone.and_then(sanitize_contact_card_phone) {
+        obj.insert("phone".into(), json!(p));
+    }
+    Value::Object(obj).to_string()
+}
+
 /// Kiểm tra `error_code` từ phản hồi API (khác 0 → trả lỗi rõ ràng kèm thông điệp).
+/// Rút `qrCodeUrl` của `uid` từ phản hồi `mget-qr` (máy chủ có thể bọc trong `data`, kể cả dạng chuỗi JSON).
+fn extract_card_qr_url(resp: &Value, uid: &str) -> Option<String> {
+    fn pick(v: &Value, uid: &str) -> Option<String> {
+        v.get(uid)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    }
+    if let Some(u) = pick(resp, uid) {
+        return Some(u);
+    }
+    let data = resp.get("data")?;
+    if let Some(u) = pick(data, uid) {
+        return Some(u);
+    }
+    let parsed: Value = serde_json::from_str(data.as_str()?).ok()?;
+    pick(&parsed, uid).or_else(|| parsed.get("data").and_then(|d| pick(d, uid)))
+}
+
 fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     let ec = resp
         .get("error_code")
@@ -7926,14 +8334,27 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
         "share.file" | "1" if !sfield(&["href", "url"]).is_empty() && kind == "share.file" => {
             let title = sfield(&["title", "fileName"]);
             let ext = title.rsplit('.').next().unwrap_or("").to_string();
-            let info = json!({
+            let f_type = pnum("fType").max(1);
+            let mut info = json!({
                 "url": clean_url(&sfield(&["href", "url"])),
                 "fileName": title,
                 "extension": if pstr("fileExt").is_empty() { ext } else { pstr("fileExt") },
                 "checksum": pstr("checksum"),
-                "size": pnum("fileSize").max(pnum("size")),
-                "fType": 1,
+                "size": pnum("fileSize").max(pnum("size")).max(pnum("totalSize")),
+                "fType": f_type,
             });
+            let fdata = match params.get("fdata").or_else(|| message.get("fdata")) {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(v @ Value::Object(_)) => v.to_string(),
+                _ => String::new(),
+            };
+            if !fdata.is_empty() {
+                info["fdata"] = json!(fdata);
+            }
+            let file_count = pnum("fileCount");
+            if file_count > 0 {
+                info["fileCount"] = json!(file_count);
+            }
             ("1", 1, info)
         }
         "chat.video.msg" | "5" => {
@@ -8839,8 +9260,25 @@ fn ingest_preload_messages_blocking(
             if msg_type == "chat.delete" {
                 let ids = deleted_ids_from_content(&content);
                 if !ids.is_empty() {
-                    core.db.delete_messages_by_ids(&ids);
+                    let (_, touched_tids) = core.db.delete_messages_by_ids_with_threads(&ids);
                     core.db.refresh_conversation_last(&thread);
+                    let mut notify_tids = touched_tids;
+                    if !thread.trim().is_empty()
+                        && thread != "0"
+                        && !notify_tids.iter().any(|t| t == &thread)
+                    {
+                        notify_tids.push(thread.clone());
+                    }
+                    for dtid in notify_tids {
+                        core.emit(
+                            "chat-event",
+                            json!({
+                                "type": "delete",
+                                "thread_id": dtid,
+                                "ids": ids,
+                            }),
+                        );
+                    }
                 }
                 continue;
             }
@@ -9548,8 +9986,10 @@ fn build_send_route(
             });
 
         if is_group {
+            let clean_grid = normalize_group_id(thread_id);
+            let grid_id = clean_grid.strip_prefix('g').unwrap_or(&clean_grid);
             let mut payload = json!({
-                "grid": thread_id,
+                "grid": grid_id,
                 "message": text,
                 "clientId": client_id,
                 "language": "vi",
@@ -9601,19 +10041,22 @@ fn build_send_route(
     }
 
     if is_group {
+        let clean_grid = normalize_group_id(thread_id);
+        let grid_id = clean_grid.strip_prefix('g').unwrap_or(&clean_grid);
         if let Some(m) = valid_mentions {
             return (
                 &["group"],
                 "https://tt-group-wpa.chat.zalo.me",
                 "/api/group/mention",
                 json!({
-                    "grid": thread_id,
+                    "grid": grid_id,
                     "message": text,
                     "clientId": client_id,
                     "mentionInfo": m.to_string(),
                     "language": "vi",
                     "visibility": 0,
                     "imei": imei,
+                    "ttl": 0,
                 }),
             );
         }
@@ -9622,11 +10065,12 @@ fn build_send_route(
             "https://tt-group-wpa.chat.zalo.me",
             "/api/group/sendmsg",
             json!({
-                "grid": thread_id,
+                "grid": grid_id,
                 "message": text,
                 "clientId": client_id,
                 "visibility": 0,
                 "imei": imei,
+                "ttl": 0,
             }),
         );
     }
@@ -9997,7 +10441,7 @@ mod tests {
         assert_eq!(reaction_code("/-ok"), ("/-ok", 68));
         assert_eq!(reaction_code(":-*"), (":-*", 8));
         assert_eq!(reaction_code(";xx"), (";xx", 29));
-        // num_or_str giữ số khi parse được (khớp shape zca parseInt).
+        // num_or_str giữ số nguyên khi parse được.
         assert_eq!(num_or_str("123"), json!(123));
         assert_eq!(num_or_str("m1"), json!("m1"));
     }
@@ -11049,44 +11493,58 @@ fn is_space_punct(ch: char) -> bool {
     matches!(ch, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']')
 }
 
-/// Các id tin bị xoá trong `content` của một bản ghi `chat.delete` (hỗ trợ cả mảng lẫn object đơn).
+/// Các id tin bị xoá trong `content` của một bản ghi `chat.delete`
+/// (hỗ trợ cả mảng, object đơn, lẫn payload lồng trong `params`/`data`/`content`).
 pub(crate) fn deleted_ids_from_content(content: &str) -> Vec<String> {
+    fn collect(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Array(arr) => {
+                for item in arr {
+                    collect(item, out);
+                }
+            }
+            Value::Object(obj) => {
+                for key in [
+                    "globalDelMsgId",
+                    "clientDelMsgId",
+                    "globalMsgId",
+                    "msgId",
+                    "cliMsgId",
+                    "realMsgId",
+                ] {
+                    let Some(value) = obj.get(key) else {
+                        continue;
+                    };
+                    let id = match value {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if !id.is_empty() && id != "0" && !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+                for nested in ["params", "data", "content", "msgs"] {
+                    if let Some(val) = obj.get(nested) {
+                        match val {
+                            Value::String(s) => {
+                                if let Some(parsed) = parse_jsonish(s) {
+                                    collect(&parsed, out);
+                                }
+                            }
+                            other => collect(other, out),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let Some(root) = parse_jsonish(content) else {
         return Vec::new();
     };
-    let items: Vec<&Value> = if let Some(arr) = root.as_array() {
-        arr.iter().collect()
-    } else if root.is_object() {
-        vec![&root]
-    } else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        for key in [
-            "globalDelMsgId",
-            "clientDelMsgId",
-            "globalMsgId",
-            "msgId",
-            "cliMsgId",
-            "realMsgId",
-        ] {
-            let Some(value) = obj.get(key) else {
-                continue;
-            };
-            let id = match value {
-                Value::String(s) => s.trim().to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            };
-            if !id.is_empty() && id != "0" && !out.contains(&id) {
-                out.push(id);
-            }
-        }
-    }
+    collect(&root, &mut out);
     out
 }
 
@@ -12446,5 +12904,72 @@ mod live_debug_tests {
         let parsed = parse_muted_ids(&v, now_sec);
         println!("[get_mute] raw={v}");
         println!("[get_mute] parsed_active_count={} ids={parsed:?}", parsed.len());
+    }
+}
+
+#[cfg(test)]
+mod send_card_tests {
+    use super::{build_contact_card_msg_info, extract_card_qr_url};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn extracts_card_qr_url_from_every_known_response_shape() {
+        let url = "https://zalo.me/g/abc";
+        assert_eq!(
+            extract_card_qr_url(&json!({ "123": url }), "123").as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            extract_card_qr_url(&json!({ "data": { "123": url } }), "123").as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            extract_card_qr_url(&json!({ "data": "{\"123\":\"https://zalo.me/g/abc\"}" }), "123")
+                .as_deref(),
+            Some(url)
+        );
+        assert_eq!(extract_card_qr_url(&json!({ "data": { "123": "  " } }), "123"), None);
+        assert_eq!(extract_card_qr_url(&json!({ "data": { "999": url } }), "123"), None);
+        assert_eq!(extract_card_qr_url(&json!({}), "123"), None);
+    }
+
+    #[test]
+    fn builds_contact_card_msg_info_with_optional_phone() {
+        let no_phone: Value =
+            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", None)).unwrap();
+        assert_eq!(no_phone["contactUid"], "u1");
+        assert_eq!(no_phone["qrCodeUrl"], "https://qr");
+        assert!(no_phone.get("phone").is_none());
+
+        let blank_phone: Value =
+            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", Some("   ")))
+                .unwrap();
+        assert!(blank_phone.get("phone").is_none());
+
+        let with_phone: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some(" +84368983631 "),
+        ))
+        .unwrap();
+        assert_eq!(with_phone["phone"], "+84368983631");
+
+        // Từ chối chuỗi chứa ký tự điều khiển hoặc quá dài (>32 ký tự).
+        let bad_ctrl: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some("0909\n123456"),
+        ))
+        .unwrap();
+        assert!(bad_ctrl.get("phone").is_none());
+
+        let too_long = "0".repeat(40);
+        let bad_len: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some(&too_long),
+        ))
+        .unwrap();
+        assert!(bad_len.get("phone").is_none());
     }
 }

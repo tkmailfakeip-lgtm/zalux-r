@@ -1,7 +1,7 @@
 //! Bơm sự kiện realtime (Tokio -> GPUI `Entity<AppStore>`), khôi phục phiên đăng nhập,
 //! điều phối sự kiện QR, tin nhắn, cuộc gọi 1-1 / nhóm, đồng bộ, và sự kiện desktop shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,27 @@ fn reset_last_sync_reload() {
     if let Ok(mut g) = last_sync_reload_slot().lock() {
         *g = (None, Instant::now());
     }
+}
+
+/// Debounce 3 giây theo `group_id` cho việc gọi `api::group_info` khi có tin nhắn hệ thống
+/// trong nhóm đang mở, tránh gửi nhiều request liên tiếp ở nhóm đông người.
+fn should_refresh_group_info_on_sys_msg(gid: &str) -> bool {
+    static LAST_GROUP_INFO_SYS_REFRESH: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST_GROUP_INFO_SYS_REFRESH.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut g) = map.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    if g.get(gid)
+        .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_secs(3))
+    {
+        return false;
+    }
+    if g.len() > 256 {
+        g.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(10));
+    }
+    g.insert(gid.to_string(), now);
+    true
 }
 
 fn clear_all_static_ui_caches() {
@@ -463,7 +484,11 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             });
         }
         "group-call-ended" => handle_group_call_ended(store, payload, cx),
-        "data-wiped" | "logged-out" => reset_session(store.clone(), cx),
+        "data-wiped" => reset_session(store.clone(), cx),
+        "logged-out" => {
+            reset_session(store.clone(), cx);
+            crate::app::social_actions::start_qr(store.clone(), cx);
+        }
         "sync-progress" => handle_sync_progress(store, payload, cx),
         "sync-postprocess-done" => handle_post_sync_or_reconnect(store, false, cx),
         "ws-reconnected" | "ws_reconnected" => handle_post_sync_or_reconnect(store, true, cx),
@@ -487,10 +512,273 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
             .detach();
         }
         "friends-changed" => {
+            if !store.read(cx).logged_in {
+                return;
+            }
+            api::clear_user_mini_cache();
+            crate::ui::info::clear_person_cache();
             refresh_friends_silent(store.clone(), cx);
             chat_actions::load_threads(store.clone(), cx);
         }
+        "alias-changed" => {
+            if !store.read(cx).logged_in {
+                return;
+            }
+            let uid = payload
+                .get("uid")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let alias = payload
+                .get("alias")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let needs_refresh = payload
+                .get("refresh")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if !uid.is_empty() {
+                api::invalidate_user_mini(&uid);
+            } else {
+                api::clear_user_mini_cache();
+            }
+            crate::ui::info::clear_person_cache();
+            if !uid.is_empty() {
+                store.update(cx, |s, cx| {
+                    let mut changed = false;
+                    let target_name = if !alias.is_empty() {
+                        Some(alias.clone())
+                    } else {
+                        s.friends
+                            .iter()
+                            .find(|f| f.uid == uid)
+                            .map(|f| f.zalo_name.trim().to_string())
+                            .filter(|z| !z.is_empty())
+                    };
+                    if let Some(ref nm) = target_name {
+                        for th in s.threads.iter_mut() {
+                            if th.id == uid && !th.group {
+                                if th.name != *nm {
+                                    th.name = nm.clone();
+                                    changed = true;
+                                }
+                                if th.alias != alias {
+                                    th.alias = alias.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                        for fr in s.friends.iter_mut() {
+                            if fr.uid == uid && fr.name != *nm {
+                                fr.name = nm.clone();
+                                changed = true;
+                            }
+                        }
+                        if let Some(pc) = s.person_card.as_mut() {
+                            if pc.uid == uid && pc.name != *nm {
+                                pc.name = nm.clone();
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        for th in s.threads.iter_mut() {
+                            if th.id == uid && !th.group && th.alias != alias {
+                                th.alias = alias.clone();
+                                changed = true;
+                            }
+                        }
+                    }
+                    if s.active.as_deref() == Some(uid.as_str()) && s.alias != alias {
+                        s.alias = alias.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+            if needs_refresh || alias.is_empty() || uid.is_empty() {
+                refresh_friends_silent(store.clone(), cx);
+                chat_actions::load_threads(store.clone(), cx);
+            }
+        }
+        "group-changed" => {
+            if !store.read(cx).logged_in {
+                return;
+            }
+            let gid = payload
+                .get("group_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if gid.is_empty() {
+                return;
+            }
+            let gname = payload
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gdesc = payload
+                .get("desc")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gavt = payload
+                .get("avatar")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gtotal = payload.get("total").and_then(|x| x.as_i64()).unwrap_or(0);
+            let (sess_gen, chat_seq_snap, is_active_now) = store.update(cx, |s, cx| {
+                let mut changed = false;
+                if let Some(th) = s.threads.iter_mut().find(|t| t.id == gid) {
+                    if !gname.is_empty() && th.name != gname {
+                        th.name = gname.clone();
+                        changed = true;
+                    }
+                    if !gavt.is_empty() && th.avatar != gavt {
+                        th.avatar = gavt.clone();
+                        changed = true;
+                    }
+                    if gtotal > 0 && th.member != gtotal {
+                        th.member = gtotal;
+                        changed = true;
+                    }
+                }
+                if let Some(cached) = s.group_info_cache.get_mut(&gid) {
+                    if !gname.is_empty() && cached.name != gname {
+                        cached.name = gname.clone();
+                        changed = true;
+                    }
+                    if !gdesc.is_empty() && cached.desc != gdesc {
+                        cached.desc = gdesc.clone();
+                        changed = true;
+                    }
+                    if !gavt.is_empty() && cached.avatar != gavt {
+                        cached.avatar = gavt.clone();
+                        changed = true;
+                    }
+                    if gtotal > 0 && cached.total != gtotal {
+                        cached.total = gtotal;
+                        changed = true;
+                    }
+                }
+                let active_now = s.active.as_deref() == Some(gid.as_str());
+                if active_now {
+                    if !gname.is_empty() && s.group_info.name != gname {
+                        s.group_info.name = gname.clone();
+                        changed = true;
+                    }
+                    if !gdesc.is_empty() && s.group_info.desc != gdesc {
+                        s.group_info.desc = gdesc.clone();
+                        changed = true;
+                    }
+                    if !gavt.is_empty() && s.group_info.avatar != gavt {
+                        s.group_info.avatar = gavt.clone();
+                        changed = true;
+                    }
+                    if gtotal > 0 && s.group_info.total != gtotal {
+                        s.group_info.total = gtotal;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+                (s.session_gen, s.chat_seq, active_now)
+            });
+            // Đồng bộ nền `api::group_info` ngay (không bị chặn bởi debounce 3s của tin hệ thống)
+            // để lấy trọn vẹn tên, mô tả (`desc`), ảnh đại diện, sĩ số & danh sách thành viên mới nhất,
+            // đồng thời kéo lại `/api/group/history` nếu nhóm đang mở để đồng bộ đủ thông báo hệ thống.
+            let store_g = store.clone();
+            let gtid = gid.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let gtid_bg = gtid.clone();
+                let (info_res, hist_res) = spawn_bg(async move {
+                    let g = api::group_info(&gtid_bg).await;
+                    let hist = if is_active_now {
+                        api::sync_history_remote(&gtid_bg).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    (g, hist)
+                })
+                .await
+                .unwrap_or_else(|_| (api::GroupInfo::default(), None));
+                let mut g = info_res;
+                let has_info = !(g.id.is_empty() && g.members.is_empty() && g.total == 0 && g.name.is_empty());
+                store_g.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if has_info {
+                        if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
+                            if !g.name.trim().is_empty() {
+                                th.name = g.name.clone();
+                            }
+                            if !g.avatar.trim().is_empty() {
+                                th.avatar = g.avatar.clone();
+                            }
+                            if g.total > 0 {
+                                th.member = g.total;
+                            }
+                        }
+                        if let Some(prev) = s.group_info_cache.get(&gtid) {
+                            if g.members.is_empty() && !prev.members.is_empty() {
+                                g.members = prev.members.clone();
+                            }
+                            if g.member_avatars.is_empty() && !prev.member_avatars.is_empty() {
+                                g.member_avatars = prev.member_avatars.clone();
+                            }
+                        }
+                        s.cache_group_info(gtid.clone(), g.clone());
+                        if s.active.as_deref() == Some(gtid.as_str()) {
+                            s.set_group_info(g);
+                        }
+                    }
+                    if s.active.as_deref() == Some(gtid.as_str())
+                        && s.chat_seq == chat_seq_snap
+                        && !s.has_newer
+                    {
+                        if let Some(fresh) = hist_res {
+                            if !fresh.is_empty() {
+                                crate::app::chat_actions::apply_loaded_messages(
+                                    s, &gtid, fresh, false, cx,
+                                );
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         "system-event" => handle_system_event(store, payload, cx),
+        "legacy-session-incomplete" => store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Phiên cũ thiếu thông tin đăng nhập. Hãy quét mã QR để đăng nhập lại.",
+                "The saved session is incomplete. Scan the QR code to sign in again.",
+            );
+            s.show_toast(msg, true, cx);
+        }),
+        "legacy-session-unencrypted" => store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Thông tin đăng nhập trong session.json cũ vẫn chưa được mã hoá. Hãy kiểm tra OS Keyring và quyền ghi tệp rồi mở lại ứng dụng.",
+                "Sign-in data in the old session.json is still unencrypted. Check the OS keyring and file permissions, then restart the app.",
+            );
+            s.keyring_warning = Some(msg.into());
+            s.show_toast(msg, true, cx);
+        }),
         "keyring-warning" => {
             let reason = payload
                 .get("reason")
@@ -1448,7 +1736,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 });
             }
 
-            update_thread_from_message(store, &tid, &m, active, cx);
+            let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
             if !m.mine {
@@ -1507,6 +1795,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 }
             }
 
+            let is_sys_msg = crate::ui::rows::is_system(&m);
+            let is_local_group_event_msg = m.kind == "group.event";
             if active {
                 store.update(cx, |s, cx| {
                     let is_call_msg = m.kind == "chat.recommended"
@@ -1599,16 +1889,187 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let _ = api::mark_seen(&tid2).await;
                     api::clear_unread_local(&tid2).await;
                 });
-            } else if m.mine {
+            } else if m.mine && is_latest_in_thread {
                 let tid2 = tid.clone();
+                let msg_ts = m.ts;
                 spawn_bg(async move {
-                    api::clear_unread_local(&tid2).await;
+                    api::clear_unread_local_if_latest(&tid2, msg_ts).await;
                 });
-            } else {
+            } else if !m.mine {
                 let tid2 = tid.clone();
                 spawn_bg(async move {
                     api::mark_delivered_bg(&tid2).await;
                 });
+                // Khi Sidebar đang thu gọn (cả desktop thu gọn lẫn màn hẹp): búng bubble tin mới cạnh giọt nước.
+                let start_timer = store.update(cx, |s, cx| {
+                    let effective_collapsed = s.compact_layout || s.desktop_sidebar_collapsed;
+                    if !effective_collapsed || s.collapsed_drawer_open {
+                        return None;
+                    }
+                    let th = s.threads.iter().find(|t| t.id == tid);
+                    if th.is_some_and(|t| t.hidden || t.muted) {
+                        return None;
+                    }
+                    let name = th
+                        .map(|t| t.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| m.sender.clone());
+                    let avatar = th.map(|t| t.avatar.clone()).unwrap_or_default();
+                    let prev = api::preview_text(&m);
+                    let ttl = s.shell_settings.sidebar_bubble_ttl_ms;
+                    s.push_or_promote_peek_bubble(tid.clone(), name, avatar, prev, ttl);
+                    cx.notify();
+                    if s.peek_timer_running {
+                        None
+                    } else {
+                        s.peek_timer_running = true;
+                        Some((s.session_gen, ttl))
+                    }
+                });
+                if let Some((sess_gen, ttl_ms)) = start_timer {
+                    let store_exp = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let wait = Duration::from_millis(ttl_ms.clamp(1500, 15000) as u64 + 60);
+                        cx.background_executor().timer(wait).await;
+                        loop {
+                            let next_wait = cx.update(|cx| {
+                                store_exp.update(cx, |s, cx| {
+                                    if !s.logged_in
+                                        || s.session_gen != sess_gen
+                                        || s.collapsed_peek_bubbles.is_empty()
+                                    {
+                                        s.peek_timer_running = false;
+                                        return None;
+                                    }
+                                    if s.peek_hover_paused {
+                                        return Some(Duration::from_millis(500));
+                                    }
+                                    let now = Instant::now();
+                                    let exiting_items = s.mark_due_peek_bubbles_exiting(now);
+                                    if !exiting_items.is_empty() {
+                                        cx.notify();
+                                        cx.spawn(async move |weak, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(305))
+                                                .await;
+                                            let _ = weak.update(cx, |s, cx| {
+                                                let mut removed = false;
+                                                for (tid, exp_gen) in &exiting_items {
+                                                    if s.dismiss_exiting_peek_bubble(
+                                                        tid, *exp_gen, true,
+                                                    ) {
+                                                        removed = true;
+                                                    }
+                                                }
+                                                if removed {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                    let next = s
+                                        .collapsed_peek_bubbles
+                                        .iter()
+                                        .filter(|b| !b.exiting)
+                                        .map(|b| b.expires_at.saturating_duration_since(now))
+                                        .min()
+                                        .map(|d| d.max(Duration::from_millis(120)));
+                                    if next.is_none() {
+                                        if s.collapsed_peek_bubbles.is_empty() {
+                                            s.peek_timer_running = false;
+                                            None
+                                        } else {
+                                            // Còn bubble đang chạy 305ms Join -> chờ ngắn rồi kết thúc gọn
+                                            Some(Duration::from_millis(340))
+                                        }
+                                    } else {
+                                        next
+                                    }
+                                })
+                            });
+                            match next_wait {
+                                Some(d) => cx.background_executor().timer(d).await,
+                                None => break,
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
+
+            // Khi có tin nhắn hệ thống/sự kiện nhóm (vd đổi tên nhóm, đổi ảnh nhóm, bật/tắt khoá gửi tin nhắn),
+            // tự động đồng bộ lại `group_info` ở nền cho cả nhóm đang mở lẫn nhóm ở sidebar để cập nhật tức thì.
+            // Bỏ qua `m.kind == "group.event"` vì `dispatch_group_event` đã phát `"group-changed"` kèm ngay sau.
+            if is_sys_msg && !is_local_group_event_msg {
+                let (sess_gen, is_group) = {
+                    let s = store.read(cx);
+                    let th_group = s
+                        .threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.group)
+                        .unwrap_or(false);
+                    let msg_is_group = payload
+                        .get("is_group")
+                        .or_else(|| payload.get("group"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    (s.session_gen, th_group || msg_is_group)
+                };
+                if is_group && should_refresh_group_info_on_sys_msg(&tid) {
+                    let store_g = store.clone();
+                    let gtid = tid.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let gtid_bg = gtid.clone();
+                        let Ok(mut g) =
+                            spawn_bg(async move { api::group_info(&gtid_bg).await }).await
+                        else {
+                            return;
+                        };
+                        let has_data =
+                            !g.id.is_empty() || !g.members.is_empty() || g.total > 0 || !g.name.is_empty();
+                        if !has_data {
+                            return;
+                        }
+                        store_g.update(cx, |s, cx| {
+                            if !s.logged_in || s.session_gen != sess_gen {
+                                return;
+                            }
+                            let mut changed = false;
+                            if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
+                                if !g.name.trim().is_empty() && th.name != g.name {
+                                    th.name = g.name.clone();
+                                    changed = true;
+                                }
+                                if !g.avatar.trim().is_empty() && th.avatar != g.avatar {
+                                    th.avatar = g.avatar.clone();
+                                    changed = true;
+                                }
+                                if g.total > 0 && th.member != g.total {
+                                    th.member = g.total;
+                                    changed = true;
+                                }
+                            }
+                            if g.members.is_empty() {
+                                if let Some(prev) = s.group_info_cache.get(&gtid) {
+                                    if !prev.members.is_empty() {
+                                        g.members = prev.members.clone();
+                                    }
+                                }
+                            }
+                            s.cache_group_info(gtid.clone(), g.clone());
+                            if s.active.as_deref() == Some(gtid.as_str()) {
+                                s.set_group_info(g);
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
         }
         "clear_unread" => {
@@ -1808,12 +2269,17 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
         }
         "delete" => {
+            api::invalidate_thread_msg_cache(&tid);
             let ids: Vec<String> = payload
                 .get("ids")
                 .and_then(|x| x.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .filter_map(|x| match x {
+                            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                            Value::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1822,11 +2288,36 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
             if active {
                 let gone: HashSet<String> = ids.into_iter().collect();
+                let tid_sync = tid.clone();
                 store.update(cx, |s, cx| {
                     let before = s.messages.len();
                     s.messages
                         .retain(|m| !(gone.contains(&m.id) || gone.contains(&m.cli_id)));
                     if s.messages.len() != before {
+                        // Vô hiệu các chỉ số `usize` phụ thuộc vị trí trong `s.messages` để tránh thao tác nhầm tin liền kề.
+                        s.selected_msgs.clear();
+                        s.forward_for = None;
+                        s.hovered_msg_idx = None;
+                        s.msg_menu = None;
+                        s.react_for = None;
+                        s.bump_messages_rev();
+                        if !s.has_newer {
+                            let tail_start = s
+                                .messages
+                                .len()
+                                .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
+                            api::update_thread_msg_cache(&tid_sync, &s.messages[tail_start..]);
+                            if let Some(prev) = s
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| !m.hidden && m.kind != "chat.delete")
+                                .cloned()
+                            {
+                                let preview = api::preview_text(&prev);
+                                sync_thread_preview_in_store(s, &tid_sync, &preview, prev.ts);
+                            }
+                        }
                         cx.notify();
                     }
                 });
@@ -2033,13 +2524,18 @@ pub fn update_thread_from_message(
     m: &api::Message,
     active: bool,
     cx: &mut App,
-) {
-    let found = store.update(cx, |s, cx| {
+) -> bool {
+    let (found, is_latest) = store.update(cx, |s, cx| {
         let mut found = false;
+        let mut is_latest = false;
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
-                if m.ts >= t.last_ts {
+                if m.mine {
+                    t.has_my_msg = true;
+                }
+                is_latest = m.ts >= t.last_ts;
+                if is_latest {
                     t.last_ts = m.ts;
                     t.last = api::preview_text(m);
                     t.last_mine = m.mine;
@@ -2055,10 +2551,10 @@ pub fn update_thread_from_message(
                     t.presence = "online".to_string();
                     api::note_friend_presence(tid, Some("online".to_string()));
                 }
-                if active || m.mine {
+                if active || (m.mine && is_latest) {
                     t.unread = 0;
                     t.last_reaction = None;
-                } else {
+                } else if !m.mine {
                     t.unread += 1;
                 }
             }
@@ -2068,11 +2564,12 @@ pub fn update_thread_from_message(
             s.sync_unread_badge();
             cx.notify();
         }
-        found
+        (found, is_latest)
     });
     if !found {
         chat_actions::load_threads(store.clone(), cx);
     }
+    found && is_latest
 }
 
 // ---------------------------------------------------------------------------

@@ -100,6 +100,31 @@ pub fn resolve_media_tool(name: &str) -> std::path::PathBuf {
             if in_bin.is_file() {
                 return in_bin;
             }
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = dir.parent() {
+                let res_bin = contents_dir.join("Resources").join("bin").join(&file_name);
+                if res_bin.is_file() {
+                    return res_bin;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(&file_name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        // GUI `.app` khởi chạy từ Finder/Spotlight trên macOS không kế thừa PATH của shell (Homebrew/MacPorts).
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            let cand = std::path::Path::new(dir).join(&file_name);
+            if cand.is_file() {
+                return cand;
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -221,6 +246,8 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p{}",
                 vec![
                     "-f".into(),
                     "avfoundation".into(),
+                    "-pixel_format".into(),
+                    "nv12".into(),
                     "-framerate".into(),
                     "30".into(),
                     "-i".into(),
@@ -364,90 +391,176 @@ impl VideoCapture {
                 height,
                 true,
             );
-            let mut cmd = Command::new(ffmpeg_executable());
-            apply_no_window(&mut cmd);
-            cmd.args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-use_wallclock_as_timestamps",
-                "1",
-            ]);
-            cmd.args(&in_args);
-            if let Some(vf) = vf_opt.as_deref() {
-                cmd.args(["-vf", vf]);
-            }
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-tune",
-                "zerolatency",
-                "-profile:v",
-                "baseline",
-                "-level",
-                "3.1",
-                "-pix_fmt",
-                "yuv420p",
-                "-fps_mode",
-                "passthrough",
-                "-g",
-                &gop,
-                "-keyint_min",
-                &keyint_min,
-                "-force_key_frames",
-                "expr:gte(t,n_forced*1.5)",
-                "-x264-params",
-                "aud=1:repeat-headers=1:annexb=1:bframes=0:scenecut=0:rc-lookahead=0:sync-lookahead=0:slices=1:threads=1:vbv-maxrate=750:vbv-bufsize=400",
-                "-b:v",
-                "600k",
-                "-maxrate",
-                "750k",
-                "-bufsize",
-                "400k",
-                "-flush_packets",
-                "1",
-                "-f",
-                "h264",
-                "-",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-            let c = cmd.spawn();
-            let mut c = match c {
-                Ok(c) => c,
-                Err(_) => return,
+            let ffmpeg_bin = ffmpeg_executable();
+            let pixel_candidates: &[Option<&str>] = if cfg!(target_os = "macos") {
+                &[Some("nv12"), Some("uyvy422"), None]
+            } else {
+                &[None]
             };
-            let Some(mut stdout) = c.stdout.take() else {
-                let _ = c.kill();
-                let _ = c.wait();
-                return;
-            };
-            *child2.lock().unwrap() = Some(c);
             let mut parser = AnnexBParser::new();
-            let mut buf = [0u8; 4096];
-            loop {
+            for (attempt_idx, mac_pix) in pixel_candidates.iter().enumerate() {
                 if stop2.load(Ordering::Relaxed) {
                     break;
                 }
-                match stdout.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        for nal in parser.push(&buf[..n]) {
-                            if tx.send(nal).is_err() {
-                                return;
+                let mut eff_in_args = in_args.clone();
+                if cfg!(target_os = "macos") {
+                    if let Some(pos) = eff_in_args.iter().position(|a| a == "-pixel_format") {
+                        if let Some(fmt) = mac_pix {
+                            if let Some(slot) = eff_in_args.get_mut(pos + 1) {
+                                *slot = (*fmt).to_string();
                             }
+                        } else if pos + 1 < eff_in_args.len() {
+                            eff_in_args.drain(pos..=pos + 1);
                         }
                     }
-                    Err(_) => break,
                 }
+                let mut cmd = Command::new(&ffmpeg_bin);
+                apply_no_window(&mut cmd);
+                cmd.args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-use_wallclock_as_timestamps",
+                    "1",
+                ]);
+                cmd.args(&eff_in_args);
+                if let Some(vf) = vf_opt.as_deref() {
+                    cmd.args(["-vf", vf]);
+                }
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-profile:v",
+                    "baseline",
+                    "-level",
+                    "3.1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-fps_mode",
+                    "passthrough",
+                    "-g",
+                    &gop,
+                    "-keyint_min",
+                    &keyint_min,
+                    "-force_key_frames",
+                    "expr:gte(t,n_forced*1.5)",
+                    "-x264-params",
+                    "aud=1:repeat-headers=1:annexb=1:bframes=0:scenecut=0:rc-lookahead=0:sync-lookahead=0:slices=1:threads=1:vbv-maxrate=750:vbv-bufsize=400",
+                    "-b:v",
+                    "600k",
+                    "-maxrate",
+                    "750k",
+                    "-bufsize",
+                    "400k",
+                    "-flush_packets",
+                    "1",
+                    "-f",
+                    "h264",
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+                let mut c = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[zalo-media] ffmpeg camera spawn failed: {e}");
+                        return;
+                    }
+                };
+                // Xả ống `stderr` trên luồng nền song song (chỉ giữ tối đa 4 KB cuối) để tránh
+                // đầy bộ đệm pipe của OS gây deadlock treo luồng hình khi gọi video kéo dài.
+                let stderr_tail = Arc::new(Mutex::new(String::new()));
+                let stderr_handle = c.stderr.take().map(|mut se| {
+                    let tail = stderr_tail.clone();
+                    thread::Builder::new()
+                        .name("zalo-ffmpeg-stderr".into())
+                        .spawn(move || {
+                            let mut chunk = [0u8; 1024];
+                            while let Ok(n) = se.read(&mut chunk) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let text = String::from_utf8_lossy(&chunk[..n]);
+                                if let Ok(mut buf) = tail.lock() {
+                                    buf.push_str(&text);
+                                    if buf.len() > 4096 {
+                                        let mut cut = buf.len() - 4096;
+                                        while cut < buf.len() && !buf.is_char_boundary(cut) {
+                                            cut += 1;
+                                        }
+                                        buf.drain(..cut);
+                                    }
+                                }
+                            }
+                        })
+                        .ok()
+                });
+                let Some(mut stdout) = c.stdout.take() else {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return;
+                };
+                *child2.lock().unwrap() = Some(c);
+                let mut buf = [0u8; 4096];
+                let mut total_bytes = 0usize;
+                loop {
+                    if stop2.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total_bytes = total_bytes.saturating_add(n);
+                            for nal in parser.push(&buf[..n]) {
+                                if tx.send(nal).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(mut child_proc) = child2.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = child_proc.wait();
+                }
+                if let Some(Some(h)) = stderr_handle {
+                    let _ = h.join();
+                }
+                if total_bytes > 0 || stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let err_msg = stderr_tail
+                    .lock()
+                    .map(|g| g.trim().to_string())
+                    .unwrap_or_default();
+                let low = err_msg.to_ascii_lowercase();
+                let is_pix_err = cfg!(target_os = "macos")
+                    && attempt_idx + 1 < pixel_candidates.len()
+                    && (low.contains("pixel format")
+                        || low.contains("nv12")
+                        || low.contains("uyvy422")
+                        || low.contains("supported pixel"));
+                if is_pix_err {
+                    eprintln!(
+                        "[zalo-media] avfoundation rejected pixel_format {:?}, retrying fallback",
+                        mac_pix
+                    );
+                    continue;
+                }
+                if !err_msg.is_empty() {
+                    eprintln!("[zalo-media] ffmpeg camera exited without frames: {err_msg}");
+                }
+                break;
             }
             for nal in parser.flush() {
                 let _ = tx.send(nal);
@@ -755,7 +868,7 @@ impl VideoCapture {
         let gop = ((fps * 3) / 2).clamp(15, 30).to_string();
         let screen_input = detect_macos_avfoundation_screen_input();
         let scale_filter = format!("scale='min({max_w},iw)':-2,format=yuv420p");
-        let c = Command::new("ffmpeg")
+        let c = Command::new(ffmpeg_executable())
             .args([
                 "-nostdin",
                 "-hide_banner",
@@ -1012,7 +1125,7 @@ pub fn parse_avfoundation_screen_index(stderr_text: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_avfoundation_screen_input() -> String {
-    if let Ok(out) = Command::new("ffmpeg")
+    if let Ok(out) = Command::new(ffmpeg_executable())
         .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1115,7 +1228,16 @@ mod tests {
         let (mac, mac_vf) = camera_input_and_filter_args("macos", "0", 640, 480, false);
         assert_eq!(
             mac,
-            vec!["-f", "avfoundation", "-framerate", "30", "-i", "0:none"]
+            vec![
+                "-f",
+                "avfoundation",
+                "-pixel_format",
+                "nv12",
+                "-framerate",
+                "30",
+                "-i",
+                "0:none"
+            ]
         );
         assert!(mac_vf.unwrap().contains("format=yuv420p"));
     }

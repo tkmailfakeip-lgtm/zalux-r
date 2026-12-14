@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, Focusable, FollowMode,
-    FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
-    ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
+    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths, Focusable,
+    FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    MouseButton, ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -28,16 +28,16 @@ use gpui_component::tooltip::Tooltip;
 use crate::api;
 use crate::app::{
     AppEvent, AppStore, MsgPreviewModalState, SideCtxMenu, SideCtxTarget, call_actions,
-    chat_actions, media_cache, social_actions,
+    chat_actions, media_actions, media_cache, social_actions,
 };
 use crate::i18n::{Lang, t};
 use crate::ui::bubbles::active_upload;
 use crate::ui::common::{
     fmt_rel_time, fmt_time, icon_btn, now_ms, presence_text, render_avatar, render_group_avatar,
-    render_inline_preview_text,
+    render_inline_preview_text, render_picker_sticker_img,
 };
 use crate::ui::icons::{IconKind, icon};
-use crate::ui::rich::extract_first_url;
+use crate::ui::rich::{ensure_greeting_stickers, extract_first_url};
 use crate::ui::rows::{Row, build_rows};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
@@ -50,6 +50,7 @@ pub use crate::ui::reaction::QUICK_REACTIONS;
 enum ChatListEntry {
     TopPad,
     LoadOlder,
+    GroupGreeting,
     Empty,
     Row(Row),
     Upload { done: i64, tot: i64 },
@@ -62,18 +63,34 @@ pub struct ChatPaneView {
     chat_search_input: Entity<InputState>,
     list_state: ListState,
     search_list_open: bool,
+    last_chat_search_query: String,
     pinned_expanded: bool,
     last_search_open: bool,
     last_active_tid: Option<String>,
     /// Theo dõi danh sách mục ảo hoá frame trước để `splice` mượt khi chèn tin cũ lên đầu.
     prev_entry_count: usize,
     prev_has_older: bool,
+    prev_has_greeting: bool,
     prev_first_msg_id: String,
     /// Bộ nhớ đệm danh sách mục đã gộp (`build_rows`) để tránh tính lại mỗi frame khi cuộn 120Hz+.
-    cached_entries_key: (String, usize, u64, String, String, bool, bool, bool, Option<(i64, i64)>),
+    cached_entries_key: (
+        String,
+        usize,
+        u64,
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+        bool,
+        usize,
+        Option<(i64, i64)>,
+    ),
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
+    /// Mốc `store.scroll_seq` đã áp dụng xuống cuối sau khi `list_state` splice xong.
+    last_scroll_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -184,8 +201,11 @@ impl ChatPaneView {
             |this, input, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let q = input.read(cx).value().to_string();
-                    this.search_list_open = !q.trim().is_empty();
-                    chat_actions::run_chat_search(this.store.clone(), q, cx);
+                    if q != this.last_chat_search_query {
+                        this.last_chat_search_query = q.clone();
+                        this.search_list_open = !q.trim().is_empty();
+                        chat_actions::run_chat_search(this.store.clone(), q, cx);
+                    }
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     let delta = if *shift { -1 } else { 1 };
@@ -195,6 +215,14 @@ impl ChatPaneView {
             },
         );
         subscriptions.push(sub_input);
+        subscriptions.push(cx.observe(&chat_search_input, |this, input, cx| {
+            let q = input.read(cx).value().to_string();
+            if q != this.last_chat_search_query {
+                this.last_chat_search_query = q.clone();
+                this.search_list_open = !q.trim().is_empty();
+                chat_actions::run_chat_search(this.store.clone(), q, cx);
+            }
+        }));
 
         // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
         let sub_store_events = cx.subscribe(&store, |this, store, event: &AppEvent, cx| match event {
@@ -238,15 +266,30 @@ impl ChatPaneView {
             chat_search_input,
             list_state,
             search_list_open: false,
+            last_chat_search_query: String::new(),
             pinned_expanded: false,
             last_search_open: false,
             last_active_tid: None,
             prev_entry_count: 0,
             prev_has_older: false,
+            prev_has_greeting: false,
             prev_first_msg_id: String::new(),
-            cached_entries_key: (String::new(), 0, 0, String::new(), String::new(), false, false, false, None),
+            cached_entries_key: (
+                String::new(),
+                0,
+                0,
+                String::new(),
+                String::new(),
+                false,
+                false,
+                false,
+                false,
+                0,
+                None,
+            ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
+            last_scroll_seq: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -261,9 +304,11 @@ impl ChatPaneView {
             self.last_active_tid = active;
             self.pinned_expanded = false;
             self.search_list_open = false;
+            self.last_chat_search_query.clear();
             self.is_scrolled_up = false;
             self.prev_entry_count = 0;
             self.prev_has_older = false;
+            self.prev_has_greeting = false;
             self.prev_first_msg_id.clear();
             if !self.chat_search_input.read(cx).value().is_empty() {
                 self.chat_search_input.update(cx, |inp, cx| {
@@ -367,8 +412,11 @@ impl ChatPaneView {
 
         // 1. Trạng thái trống (chưa chọn hội thoại)
         let Some(tid) = active_tid else {
-            let compact_layout = self.store.read(cx).compact_layout;
-            return render_empty_pane(&self.store, compact_layout, lang, pal);
+            let show_open_btn = {
+                let s = self.store.read(cx);
+                s.compact_layout || s.desktop_sidebar_collapsed
+            };
+            return render_empty_pane(&self.store, show_open_btn, lang, pal);
         };
 
         let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
@@ -410,7 +458,7 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let (last_msg_id, messages_rev) = {
+        let (last_msg_id, messages_rev, scroll_seq) = {
             let s = self.store.read(cx);
             let lid = s
                 .messages
@@ -422,8 +470,33 @@ impl ChatPaneView {
                     )
                 })
                 .unwrap_or_default();
-            (lid, s.messages_rev)
+            (lid, s.messages_rev, s.scroll_seq)
         };
+        let (has_created_card_now, hydrated_sys_count) = {
+            let s = self.store.read(cx);
+            let mut has_created = false;
+            let mut sys_count = 0usize;
+            for m in &s.messages {
+                let hydrated = m
+                    .rich
+                    .as_ref()
+                    .and_then(|r| crate::ui::rich::peek_hydrated_rich_for_msg(m, r));
+                if let Some(gk) = crate::ui::rows::detect_group_system_kind_with_rich(
+                    m,
+                    hydrated.as_ref(),
+                    is_group,
+                    lang,
+                ) {
+                    sys_count += 1;
+                    if matches!(gk, crate::ui::rows::GroupSystemKind::GroupCreated) {
+                        has_created = true;
+                    }
+                }
+            }
+            (is_group && has_created, sys_count)
+        };
+        let has_greeting_now =
+            !has_older && is_group && !loading_chat && !has_created_card_now && msg_count <= 20;
         let cache_key = (
             tid.clone(),
             msg_count,
@@ -433,6 +506,8 @@ impl ChatPaneView {
             is_group,
             has_older,
             loading_chat,
+            has_created_card_now,
+            hydrated_sys_count,
             upload_pair,
         );
         let entries_rebuilt = self.cached_entries_key != cache_key;
@@ -441,13 +516,17 @@ impl ChatPaneView {
                 let s = self.store.read(cx);
                 build_rows(&s.messages, is_group)
             };
-            let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 4);
+            let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 5);
             entries.push(ChatListEntry::TopPad);
             if has_older {
                 entries.push(ChatListEntry::LoadOlder);
+            } else if has_greeting_now {
+                entries.push(ChatListEntry::GroupGreeting);
             }
             if rows.is_empty() {
-                entries.push(ChatListEntry::Empty);
+                if !is_group || loading_chat {
+                    entries.push(ChatListEntry::Empty);
+                }
             } else {
                 for r in rows {
                     entries.push(ChatListEntry::Row(r));
@@ -470,12 +549,21 @@ impl ChatPaneView {
             && first_msg_id != self.prev_first_msg_id
             && total_entries > old_len
             && old_len > 0;
+        let dropped_top_greeting = !thread_switched
+            && !prepended_older
+            && self.prev_has_greeting
+            && !has_greeting_now
+            && old_len == total_entries + 1;
 
         if thread_switched || (self.prev_entry_count <= 3 && msg_count > 0 && at_bottom_store) {
             self.list_state.reset(total_entries);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.list_state.scroll_to_end();
             self.is_scrolled_up = false;
+        } else if dropped_top_greeting {
+            // `GroupGreeting` nằm cố định ở index 1 (ngay sau `TopPad`): splice đúng `1..2`
+            // thay vì cắt ở đuôi để không làm lệch cache chiều cao các hàng phía dưới.
+            self.list_state.splice(1..2, 0);
         } else if prepended_older {
             // Chèn tin cũ lên đầu danh sách: dùng `splice` và neo lại đúng tin đầu cũ
             // (nằm ngay đáy đoạn tin vừa lazy-load) để người dùng tiếp tục cuộn lên mạch lạc,
@@ -543,8 +631,15 @@ impl ChatPaneView {
                 self.list_state.scroll_to_end();
             }
         }
+        if scroll_seq != self.last_scroll_seq {
+            self.last_scroll_seq = scroll_seq;
+            self.is_scrolled_up = false;
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+        }
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;
+        self.prev_has_greeting = has_greeting_now;
         self.prev_first_msg_id = first_msg_id;
 
         let entries_rc = self.cached_entries.clone();
@@ -596,6 +691,9 @@ impl ChatPaneView {
                                 .child(older_label),
                         )
                         .into_any_element()
+                }
+                ChatListEntry::GroupGreeting => {
+                    render_group_greeting_card(&store_item, "top", pal, lang, cx)
                 }
                 ChatListEntry::Empty => {
                     let empty_msg = if loading_chat {
@@ -906,7 +1004,8 @@ impl ChatPaneView {
             composer
         };
 
-        // 7. Root ChatPane + Dropdown ChatMenu phủ góc trên phải
+        // 7. Root ChatPane + kéo-thả tệp/ảnh trên toàn khung hội thoại (#29) + Dropdown ChatMenu
+        let store_drop = self.store.clone();
         let mut root = div()
             .id("chat-pane")
             .relative()
@@ -916,6 +1015,20 @@ impl ChatPaneView {
             .bg(pal.chat_bg)
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(pal.accent_soft).border_2().border_color(pal.accent)
+            })
+            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                let list: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    chat_actions::queue_pending_files(store_drop.clone(), list, cx);
+                }
+            })
             .child(header)
             .when_some(search_bar, |el, bar| el.child(bar))
             .when_some(pinned_bar, |el, bar| el.child(bar))
@@ -1684,14 +1797,14 @@ impl ChatPaneView {
             let st_n = self.store.clone();
             let is_exp = self.pinned_expanded;
             let pill_bg = if is_exp {
-                hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.18 })
+                hexa(pal.accent_rgb, if pal.is_dark { 0.26 } else { 0.18 })
             } else {
                 pal.accent_soft
             };
             let pill_border = if is_exp {
-                hexa(0x3f9bff, 0.45)
+                hexa(pal.accent_rgb, 0.45)
             } else {
-                hexa(0x0b7cff, 0.25)
+                hexa(pal.accent_rgb, 0.25)
             };
             right = right
                 .child(icon_btn(
@@ -1722,7 +1835,7 @@ impl ChatPaneView {
                         .text_color(pal.accent_fg)
                         .whitespace_nowrap()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                        .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.26)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.pinned_expanded = !this.pinned_expanded;
@@ -2439,15 +2552,312 @@ fn render_empty_pane(
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        st_open.update(cx, |s, cx| {
-                            s.compact_sidebar_open = true;
-                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                            cx.notify();
+                        let should_uncollapse = st_open.update(cx, |s, cx| {
+                            if s.compact_layout {
+                                s.collapsed_drawer_open = true;
+                                s.unread_peek_open = false;
+                                s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                                cx.notify();
+                                false
+                            } else {
+                                s.set_desktop_sidebar_collapsed(false);
+                                cx.notify();
+                                true
+                            }
                         });
+                        if should_uncollapse {
+                            let updated = crate::system::SystemManager::update_shell_settings(
+                                serde_json::json!({ "sidebar_collapsed": false }),
+                            );
+                            st_open.update(cx, |s, _| s.shell_settings = updated);
+                        }
                     })
                     .child(icon(IconKind::Chat, 14.0, pal.accent_fg))
                     .child(t(lang, "Mở danh sách hội thoại", "Open conversations")),
             )
         })
+        .into_any_element()
+}
+
+/// Thẻ chào mừng đầu nhóm mới tạo (chuẩn Zalo: avatar + tên nhóm, hàng avatar thành viên + nút `+` mời thêm,
+/// nút `👋 Vẫy tay chào` gửi sticker ngay, dải 5 sticker chào gợi ý & nút mở QR/thông tin nhóm).
+pub(crate) fn render_group_greeting_card(
+    store: &Entity<AppStore>,
+    id_salt: &str,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let (gid, gname, gavatar, gdesc, is_creator, members, member_avatars) = {
+        let s = store.read(cx);
+        let th = s.active_thread();
+        let gid = s.active.clone().unwrap_or_default();
+        let gname = th
+            .map(|t| t.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| s.group_info.name.clone());
+        let gavatar = th
+            .map(|t| t.avatar.clone())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| s.group_info.avatar.clone());
+        let gdesc = s.group_info.desc.trim().to_string();
+        let my_uid = if !s.my_uid.is_empty() {
+            s.my_uid.clone()
+        } else {
+            s.me.uid.clone()
+        };
+        let is_creator = !my_uid.is_empty() && s.group_info.creator_id == my_uid;
+        let members = s.group_info.members.clone();
+        let member_avatars = th
+            .map(|t| t.member_avatars.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| s.group_info.member_avatars.clone());
+        (gid, gname, gavatar, gdesc, is_creator, members, member_avatars)
+    };
+
+    let hello_stickers: Vec<api::StickerHit> = ensure_greeting_stickers(store, 0, cx)
+        .into_iter()
+        .take(5)
+        .collect();
+    let first_sticker = hello_stickers.first().cloned();
+
+    let mut mem_row = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .pt(px(2.0));
+    if !members.is_empty() {
+        for m in members.iter().take(5) {
+            mem_row = mem_row.child(render_avatar(
+                store,
+                &m.avatar,
+                &m.name,
+                32.0,
+                false,
+                pal,
+                cx,
+            ));
+        }
+    } else {
+        for (i, av) in member_avatars.iter().take(4).enumerate() {
+            mem_row = mem_row.child(render_avatar(
+                store,
+                av,
+                &format!("M{}", i + 1),
+                32.0,
+                false,
+                pal,
+                cx,
+            ));
+        }
+    }
+    let st_inv = store.clone();
+    mem_row = mem_row.child(
+        div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "grp-greet-invite-{id_salt}"
+            ))))
+            .size(px(32.0))
+            .rounded_full()
+            .bg(pal.accent_soft)
+            .border_1()
+            .border_color(pal.accent_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.surface3))
+            .tooltip(move |window, cx| {
+                Tooltip::new(t(lang, "Thêm thành viên", "Add members")).build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_inv.update(cx, |s, cx| {
+                    s.invite_group_open = true;
+                    cx.notify();
+                });
+            })
+            .child(icon(IconKind::UserPlus, 14.0, pal.accent_fg)),
+    );
+
+    let st_wave = store.clone();
+    let wave_stk = first_sticker.clone();
+    let wave_btn = div()
+        .id(ElementId::Name(SharedString::from(format!(
+            "grp-greet-wave-{id_salt}"
+        ))))
+        .mt(px(4.0))
+        .px(px(16.0))
+        .py(px(7.0))
+        .rounded_full()
+        .bg(pal.surface2)
+        .border_1()
+        .border_color(pal.border_strong)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.accent_soft).border_color(pal.accent))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if let Some(ref stk) = wave_stk {
+                let kind = if stk.kind > 0 { stk.kind } else { 7 };
+                media_actions::send_sticker_now(st_wave.clone(), stk.id, stk.cat_id, kind, cx);
+            } else {
+                media_actions::open_picker(st_wave.clone(), 0, cx);
+            }
+        })
+        .child("👋")
+        .child(t(lang, "Vẫy tay chào", "Wave to say hi"));
+
+    let subtitle = if !gdesc.is_empty() {
+        gdesc
+    } else if is_creator {
+        t(lang, "Bạn vừa tạo nhóm", "You created this group").to_string()
+    } else {
+        t(
+            lang,
+            "Bắt đầu chia sẻ những câu chuyện thú vị cùng nhau",
+            "Start sharing interesting stories together",
+        )
+        .to_string()
+    };
+
+    let mut card = div()
+        .w(px(388.0))
+        .max_w_full()
+        .px(px(18.0))
+        .py(px(16.0))
+        .rounded(px(16.0))
+        .bg(pal.surface)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow_sm()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .child(render_group_avatar(
+            store,
+            &gavatar,
+            &gname,
+            &member_avatars,
+            members.len() as i64,
+            56.0,
+            pal.surface,
+            pal,
+            cx,
+        ))
+        .child(
+            div()
+                .text_size(px(15.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.text)
+                .text_center()
+                .child(if gname.is_empty() {
+                    t(lang, "Nhóm trò chuyện", "Group chat").to_string()
+                } else {
+                    gname
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .text_center()
+                .child(subtitle),
+        )
+        .child(mem_row)
+        .child(wave_btn);
+
+    if !hello_stickers.is_empty() {
+        let mut strip = div()
+            .w_full()
+            .mt(px(4.0))
+            .px(px(6.0))
+            .py(px(6.0))
+            .rounded(px(12.0))
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0));
+        for (idx, stk) in hello_stickers.into_iter().enumerate() {
+            let st_s = store.clone();
+            let sid = stk.id;
+            let cid = stk.cat_id;
+            let skind = if stk.kind > 0 { stk.kind } else { 7 };
+            let key = format!("grp-greet-stk-{gid}-{id_salt}-{idx}-{sid}");
+            let thumb = api::sticker_url(sid, 130);
+            strip = strip.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(key.clone())))
+                    .flex_1()
+                    .h(px(54.0))
+                    .rounded(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        media_actions::send_sticker_now(st_s.clone(), sid, cid, skind, cx);
+                    })
+                    .child(render_picker_sticker_img(
+                        store, &key, sid, &thumb, 46.0, pal, cx,
+                    )),
+            );
+        }
+        card = card.child(strip);
+    }
+
+    let st_qr = store.clone();
+    card = card.child(
+        div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "grp-greet-qr-{gid}-{id_salt}"
+            ))))
+            .w_full()
+            .pt(px(8.0))
+            .mt(px(2.0))
+            .border_t_1()
+            .border_color(pal.border)
+            .text_center()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(pal.accent_fg)
+            .cursor_pointer()
+            .hover(move |s| s.text_color(pal.accent2))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_qr.update(cx, |s, cx| {
+                    s.group_popup_open = true;
+                    s.group_popup_settings = false;
+                    s.group_popup_members = false;
+                    cx.notify();
+                });
+            })
+            .child(t(
+                lang,
+                "Xem thông tin & link tham gia nhóm",
+                "View group info & invite link",
+            )),
+    );
+
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(card)
         .into_any_element()
 }

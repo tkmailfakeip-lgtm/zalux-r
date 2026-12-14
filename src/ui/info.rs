@@ -9,13 +9,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    SharedString, Subscription, Window, div, linear_color_stop, linear_gradient, px,
+    Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Window, div,
+    ease_out_quint, linear_color_stop, linear_gradient, px,
 };
+use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::tooltip::Tooltip;
 
 use crate::api;
 use crate::app::{
@@ -337,8 +341,6 @@ pub struct InfoPanelView {
     store: Entity<AppStore>,
     alias_input: Entity<InputState>,
     group_name_input: Entity<InputState>,
-    reminder_input: Entity<InputState>,
-    todo_input: Entity<InputState>,
     archive_search_input: Entity<InputState>,
     archive_tab: Option<usize>,
     archive_photo_limit: usize,
@@ -366,14 +368,6 @@ impl InfoPanelView {
         let group_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(lang, "Tên nhóm mới…", "New group name…"))
-        });
-        let reminder_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(lang, "Nội dung nhắc hẹn…", "Reminder content…"))
-        });
-        let todo_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(lang, "Thêm việc cần làm…", "Add a to-do…"))
         });
         let archive_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -423,29 +417,6 @@ impl InfoPanelView {
             },
         ));
         subs.push(cx.subscribe_in(
-            &reminder_input,
-            window,
-            |this, state, ev: &InputEvent, window, cx| {
-                let val = state.read(cx).value().to_string();
-                this.store.update(cx, |s, _| s.reminder_title = val);
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    social_actions::reminder_now(this.store.clone(), cx);
-                    state.update(cx, |inp, cx| inp.set_value("", window, cx));
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &todo_input,
-            window,
-            |this, state, ev: &InputEvent, window, cx| {
-                let val = state.read(cx).value().to_string();
-                this.store.update(cx, |s, _| s.todo_draft = val);
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.submit_todo(window, cx);
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
             &archive_search_input,
             window,
             |_this, _, ev: &InputEvent, _, cx| {
@@ -454,6 +425,16 @@ impl InfoPanelView {
                 }
             },
         ));
+        {
+            let mut prev_q = String::new();
+            subs.push(cx.observe(&archive_search_input, move |_, inp, cx| {
+                let cur = inp.read(cx).value().to_string();
+                if cur != prev_q {
+                    prev_q = cur;
+                    cx.notify();
+                }
+            }));
+        }
 
         let mut collapsed = HashSet::new();
         collapsed.insert("reminders");
@@ -463,8 +444,6 @@ impl InfoPanelView {
             store,
             alias_input,
             group_name_input,
-            reminder_input,
-            todo_input,
             archive_search_input,
             archive_tab: None,
             archive_photo_limit: 120,
@@ -494,30 +473,9 @@ impl InfoPanelView {
         self.group_name_input.update(cx, |st, cx| {
             st.set_placeholder(t(lang, "Tên nhóm mới…", "New group name…"), window, cx);
         });
-        self.reminder_input.update(cx, |st, cx| {
-            st.set_placeholder(
-                t(lang, "Nội dung nhắc hẹn…", "Reminder content…"),
-                window,
-                cx,
-            );
-        });
-        self.todo_input.update(cx, |st, cx| {
-            st.set_placeholder(t(lang, "Thêm việc cần làm…", "Add a to-do…"), window, cx);
-        });
         self.archive_search_input.update(cx, |st, cx| {
             st.set_placeholder(t(lang, "Tìm kiếm…", "Search…"), window, cx);
         });
-    }
-
-    fn submit_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let content = self.todo_input.read(cx).value().trim().to_string();
-        if content.is_empty() {
-            return;
-        }
-        let tid = self.store.read(cx).active.clone();
-        social_actions::todo_create_now(self.store.clone(), content, tid, cx);
-        self.todo_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
     fn fetch_auto_delete_if_needed(&mut self, tid: &str, cx: &mut Context<Self>) {
@@ -1115,7 +1073,7 @@ impl InfoPanelView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let q = self.archive_search_input.read(cx).value().trim().to_lowercase();
+        let q = crate::ui::sidebar::fold_vi_search(self.archive_search_input.read(cx).value().trim());
         let st_close = self.store.clone();
         let view_back = cx.entity().clone();
 
@@ -1284,7 +1242,7 @@ impl InfoPanelView {
                 let filt: Vec<&api::MediaFile> = media
                     .files
                     .iter()
-                    .filter(|f| q.is_empty() || f.title.to_lowercase().contains(&q))
+                    .filter(|f| q.is_empty() || crate::ui::sidebar::fold_vi_search(&f.title).contains(&q))
                     .collect();
                 if filt.is_empty() {
                     body = body.child(
@@ -1311,9 +1269,9 @@ impl InfoPanelView {
                     .iter()
                     .filter(|l| {
                         q.is_empty()
-                            || l.title.to_lowercase().contains(&q)
-                            || l.url.to_lowercase().contains(&q)
-                            || l.host.to_lowercase().contains(&q)
+                            || crate::ui::sidebar::fold_vi_search(&l.title).contains(&q)
+                            || crate::ui::sidebar::fold_vi_search(&l.url).contains(&q)
+                            || crate::ui::sidebar::fold_vi_search(&l.host).contains(&q)
                     })
                     .collect();
                 if filt.is_empty() {
@@ -1359,7 +1317,6 @@ impl Render for InfoPanelView {
             group,
             pinned,
             reminders,
-            reminder_delay,
             todos,
             todo_loading,
             messages,
@@ -1399,7 +1356,6 @@ impl Render for InfoPanelView {
                 s.group_info.clone(),
                 s.pinned.clone(),
                 s.reminders.clone(),
-                s.reminder_delay_mins,
                 s.todos.clone(),
                 s.todo_loading,
                 s.messages.clone(),
@@ -1673,20 +1629,55 @@ impl Render for InfoPanelView {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(av_box)
             .child(name_block);
 
-        if is_group && group_total > 0 {
-            identity = identity.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(pal.muted)
-                    .child(format!(
-                        "{group_total} {}",
-                        t(lang, "thành viên", "members")
-                    )),
-            );
+        if is_group {
+            if group_total > 0 {
+                identity = identity.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(format!(
+                            "{group_total} {}",
+                            t(lang, "thành viên", "members")
+                        )),
+                );
+            }
+        } else if !is_oa && !is_cloud {
+            let extra_p = ensure_person_extra(&self.store, &tid, tid == my_uid, cx);
+            let user_bio = extra_p
+                .detail
+                .as_ref()
+                .map(|d| d.status.trim().to_string())
+                .filter(|st| !st.is_empty())
+                .or_else(|| {
+                    self.store
+                        .read(cx)
+                        .friends
+                        .iter()
+                        .find(|f| f.uid == tid)
+                        .map(|f| f.status.trim().to_string())
+                        .filter(|st| {
+                            !st.is_empty()
+                                && !matches!(
+                                    st.to_ascii_lowercase().as_str(),
+                                    "online" | "offline" | "1" | "0"
+                                )
+                        })
+                });
+            if let Some(bio_txt) = user_bio {
+                identity = identity.child(
+                    div()
+                        .max_w_full()
+                        .px(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.text2)
+                        .text_center()
+                        .child(bio_txt),
+                );
+            }
         }
 
         // --- Hàng 4 nút nhanh tròn 38px chuẩn Zalo: Tắt thông báo, Ghim, Ẩn trò chuyện, Tạo nhóm / Quản lý nhóm ---
@@ -2609,16 +2600,20 @@ impl Render for InfoPanelView {
             let st_cpoll = self.store.clone();
             let create_poll_btn = div()
                 .id("info-create-poll-btn")
-                .px(px(7.0))
-                .py(px(2.0))
+                .h(px(24.0))
+                .px(px(8.0))
                 .rounded(px(6.0))
                 .bg(pal.accent_soft)
                 .border_1()
                 .border_color(pal.accent)
-                .text_size(px(10.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.accent_fg)
                 .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -2762,8 +2757,36 @@ impl Render for InfoPanelView {
             body = body.child(poll_sec);
         }
 
-        // 7) NHẮC HẸN (Collapsible — mặc định thu gọn giống `main`)
+        // 7) NHẮC HẸN (Collapsible — đồng bộ nút `+ Tạo` mở popup riêng giống Bình chọn)
         {
+            let st_crem = self.store.clone();
+            let create_rem_btn = div()
+                .id("info-create-rem-btn")
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(pal.accent_soft)
+                .border_1()
+                .border_color(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st_crem.update(cx, |s, cx| {
+                        s.reminder_modal_open = true;
+                        cx.notify();
+                    });
+                })
+                .child(t(lang, "+ Tạo", "+ New"))
+                .into_any_element();
+
             let mut rem_sec = div()
                 .pb(px(10.0))
                 .border_b_1()
@@ -2778,68 +2801,12 @@ impl Render for InfoPanelView {
                         t(lang, "Danh sách nhắc hẹn", "Reminders"),
                         reminders.len()
                     ),
-                    None,
+                    Some(create_rem_btn),
                     false,
                     cx,
                 ));
 
             if !is_closed("reminders") {
-                let view_rem_add = cx.entity().clone();
-                let mut delay_chips = div().flex().flex_wrap().gap(px(5.0));
-                for (vi_l, en_l, mins) in [
-                    ("+15p", "+15m", 15i64),
-                    ("+1 giờ", "+1h", 60),
-                    ("+3 giờ", "+3h", 180),
-                    ("Ngày mai", "Tomorrow", 1440),
-                ] {
-                    let on = reminder_delay == mins;
-                    let st_d = self.store.clone();
-                    delay_chips = delay_chips.child(
-                        div()
-                            .id(SharedString::from(format!("info-rem-d-{mins}")))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .bg(if on { pal.accent_soft } else { pal.surface2 })
-                            .border_1()
-                            .border_color(if on { pal.accent } else { pal.border })
-                            .text_size(px(11.0))
-                            .text_color(if on { pal.accent_fg } else { pal.text2 })
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                st_d.update(cx, |s, cx| {
-                                    s.reminder_delay_mins = mins;
-                                    cx.notify();
-                                });
-                            })
-                            .child(t(lang, vi_l, en_l)),
-                    );
-                }
-
-                rem_sec = rem_sec
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(Input::new(&self.reminder_input)))
-                            .child(action_btn(
-                                "info-rem-create",
-                                t(lang, "Tạo", "Create"),
-                                true,
-                                false,
-                                pal,
-                                move |window, cx| {
-                                    view_rem_add.update(cx, |this, cx| {
-                                        social_actions::reminder_now(this.store.clone(), cx);
-                                        this.reminder_input
-                                            .update(cx, |inp, cx| inp.set_value("", window, cx));
-                                    });
-                                },
-                            )),
-                    )
-                    .child(delay_chips);
-
                 if reminders.is_empty() {
                     rem_sec = rem_sec.child(
                         div()
@@ -2967,24 +2934,58 @@ impl Render for InfoPanelView {
             body = body.child(rem_sec);
         }
 
-        // 8) TO-DO (Giao việc — collapsible)
+        // 8) TO-DO (Giao việc — đồng bộ nút `+ Tạo` mở popup riêng giống Bình chọn & Nhắc hẹn)
         {
             let st_td_ref = self.store.clone();
-            let td_ref_btn = div()
-                .id("info-todo-refresh")
-                .size(px(22.0))
-                .rounded(px(6.0))
+            let st_ctodo = self.store.clone();
+            let td_header_actions = div()
                 .flex()
                 .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.surface3))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    social_actions::load_todos_now(st_td_ref.clone(), cx);
-                })
-                .child(icon(IconKind::Refresh, 12.0, pal.muted))
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .id("info-todo-refresh")
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            social_actions::load_todos_now(st_td_ref.clone(), cx);
+                        })
+                        .child(icon(IconKind::Refresh, 12.0, pal.muted)),
+                )
+                .child(
+                    div()
+                        .id("info-create-todo-btn")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            st_ctodo.update(cx, |s, cx| {
+                                s.todo_modal_open = true;
+                                cx.notify();
+                            });
+                        })
+                        .child(t(lang, "+ Tạo", "+ New")),
+                )
                 .into_any_element();
 
             let mut todo_sec = div()
@@ -3001,33 +3002,12 @@ impl Render for InfoPanelView {
                         t(lang, "Giao việc (To-Do)", "To-Do"),
                         todos.len()
                     ),
-                    Some(td_ref_btn),
+                    Some(td_header_actions),
                     true,
                     cx,
                 ));
 
             if !is_closed("todos") {
-                let view_td_add = cx.entity().clone();
-                todo_sec = todo_sec.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().flex_1().min_w(px(0.0)).child(Input::new(&self.todo_input)))
-                        .child(action_btn(
-                            "info-todo-add",
-                            t(lang, "Thêm", "Add"),
-                            true,
-                            false,
-                            pal,
-                            move |window, cx| {
-                                view_td_add.update(cx, |this, cx| {
-                                    this.submit_todo(window, cx);
-                                });
-                            },
-                        )),
-                );
-
                 if todo_loading && todos.is_empty() {
                     todo_sec = todo_sec.child(
                         div()
@@ -3511,14 +3491,26 @@ pub fn render_info_panel(view: &Entity<InfoPanelView>) -> AnyElement {
 #[derive(Clone, Default)]
 struct CachedPersonExtra {
     detail: Option<api::UserProfileDetail>,
+    detail_attempted_at: Option<std::time::Instant>,
     shared_photos: Vec<api::MediaPhoto>,
     related_gids: Vec<String>,
 }
 
 const MAX_PERSON_CACHE_ENTRIES: usize = 256;
+const PERSON_DETAIL_RETRY_SECS: u64 = 90;
 
 static PERSON_CACHE: OnceLock<Mutex<HashMap<String, CachedPersonExtra>>> = OnceLock::new();
 static PERSON_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static PERSON_POPUP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GROUP_POPUP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn mark_person_popup_closed() {
+    PERSON_POPUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mark_group_popup_closed() {
+    GROUP_POPUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn clear_person_cache() {
     if let Some(c) = PERSON_CACHE.get() {
@@ -3545,8 +3537,13 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         return CachedPersonExtra::default();
     }
     let cache = PERSON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some(hit) = g.get(uid) {
+    let cached_hit = cache.lock().ok().and_then(|g| g.get(uid).cloned());
+    if let Some(ref hit) = cached_hit {
+        let detail_fresh = hit.detail.is_some()
+            || hit
+                .detail_attempted_at
+                .is_some_and(|t| t.elapsed().as_secs() < PERSON_DETAIL_RETRY_SECS);
+        if detail_fresh {
             return hit.clone();
         }
     }
@@ -3556,26 +3553,22 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         .map(|mut g| g.insert(uid.to_string()))
         .unwrap_or(false);
     if should_fetch {
-        let uid_bg = uid.to_string();
-        let st = store.clone();
-        cx.spawn(async move |cx: &mut AsyncApp| {
-            let uid_k = uid_bg.clone();
-            let extra = spawn_bg(async move {
-                let (prof, media, groups) = tokio::join!(
-                    api::user_profile(&uid_bg),
-                    api::media(&uid_bg),
-                    api::related_groups(&uid_bg),
-                );
-                CachedPersonExtra {
-                    detail: prof.ok(),
-                    shared_photos: media.photos,
-                    related_gids: groups.unwrap_or_default(),
-                }
-            })
-            .await
-            .unwrap_or_default();
+        // Đồng bộ hoàn tất cả 2 pha trước khi gỡ khỏi `PERSON_INFLIGHT` (tránh gỡ sớm khi Pha 2 xong trước Pha 1).
+        let pending_phases = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(2));
 
-            st.update(cx, |s, cx| {
+        // Pha 1: tải `user_profile` (có `full_avatar` & ảnh bìa) độc lập để trả kết quả ngay,
+        // không bị nghẽn bởi `api::media` / `api::related_groups`.
+        let uid_p = uid.to_string();
+        let st_p = store.clone();
+        let phases_p1 = pending_phases.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let uid_k = uid_p.clone();
+            let prof_opt = spawn_bg(async move { api::user_profile(&uid_p).await.ok() })
+                .await
+                .ok()
+                .flatten();
+
+            st_p.update(cx, |s, cx| {
                 if s.session_gen == sess_gen && s.logged_in {
                     if let Ok(mut g) = PERSON_CACHE
                         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -3586,21 +3579,127 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
                                 g.remove(&evict_k);
                             }
                         }
-                        g.insert(uid_k.clone(), extra);
+                        let entry = g.entry(uid_k.clone()).or_default();
+                        entry.detail_attempted_at = Some(std::time::Instant::now());
+                        if let Some(ref det) = prof_opt {
+                            entry.detail = Some(det.clone());
+                        }
                     }
+                    if let Some(ref det) = prof_opt {
+                        // Nếu người dùng đã bấm phóng to avatar trong Lightbox khi `full_avatar`
+                        // chưa kịp về: tự động nâng cấp nóng URL của Lightbox lên bản độ phân giải gốc!
+                        let full_av = det.full_avatar.trim();
+                        if !full_av.is_empty() {
+                            let low_av = det.avatar.trim();
+                            let thread_av = s
+                                .threads
+                                .iter()
+                                .find(|t| t.id == uid_k && !t.group)
+                                .map(|t| t.avatar.trim().to_string())
+                                .unwrap_or_default();
+                            let person_av = s
+                                .person_card
+                                .as_ref()
+                                .filter(|p| p.uid == uid_k)
+                                .map(|p| p.avatar.trim().to_string())
+                                .unwrap_or_default();
+                            if let Some(lb) = s.lightbox.as_mut() {
+                                for it in lb.items.iter_mut() {
+                                    let cur = it.url.trim();
+                                    let is_same_avatar = !cur.is_empty()
+                                        && cur != full_av
+                                        && (cur == low_av
+                                            || (!thread_av.is_empty() && cur == thread_av)
+                                            || (!person_av.is_empty() && cur == person_av));
+                                    if is_same_avatar {
+                                        it.url = full_av.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                if phases_p1.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
                     if let Ok(mut g) = PERSON_INFLIGHT
                         .get_or_init(|| Mutex::new(HashSet::new()))
                         .lock()
                     {
                         g.remove(&uid_k);
                     }
-                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
+        // Pha 2: tải song song ảnh chung + nhóm chung ở nền rồi gộp vào cache.
+        let uid_bg = uid.to_string();
+        let st = store.clone();
+        let phases_p2 = pending_phases;
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let uid_k = uid_bg.clone();
+            let (shared_photos, related_gids) = spawn_bg(async move {
+                let (media, groups) = tokio::join!(
+                    api::media(&uid_bg),
+                    api::related_groups(&uid_bg),
+                );
+                (media.photos, groups.unwrap_or_default())
+            })
+            .await
+            .unwrap_or_default();
+
+            st.update(cx, |s, cx| {
+                let has_new_extra = !shared_photos.is_empty() || !related_gids.is_empty();
+                if s.session_gen == sess_gen && s.logged_in {
+                    if let Ok(mut g) = PERSON_CACHE
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                    {
+                        if let Some(entry) = g.get_mut(&uid_k) {
+                            entry.shared_photos = shared_photos;
+                            entry.related_gids = related_gids;
+                        } else if has_new_extra {
+                            if g.len() >= MAX_PERSON_CACHE_ENTRIES {
+                                if let Some(evict_k) = g.keys().next().cloned() {
+                                    g.remove(&evict_k);
+                                }
+                            }
+                            g.insert(
+                                uid_k.clone(),
+                                CachedPersonExtra {
+                                    detail: None,
+                                    detail_attempted_at: Some(std::time::Instant::now()),
+                                    shared_photos,
+                                    related_gids,
+                                },
+                            );
+                        }
+                    }
+                    if has_new_extra {
+                        cx.notify();
+                    }
+                }
+                if phases_p2.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    if let Ok(mut g) = PERSON_INFLIGHT
+                        .get_or_init(|| Mutex::new(HashSet::new()))
+                        .lock()
+                    {
+                        g.remove(&uid_k);
+                    }
                 }
             });
         })
         .detach();
     }
-    CachedPersonExtra::default()
+    cached_hit.unwrap_or_default()
+}
+
+struct PersonCardEditState {
+    editing: bool,
+    uid: String,
+    epoch: u64,
+    placeholder: String,
+    alias_input: Entity<InputState>,
 }
 
 pub fn render_person_card(
@@ -3609,26 +3708,69 @@ pub fn render_person_card(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (lang, pal, me_uid, me, thread_match, is_friend_list, all_threads) = {
+    let (lang, pal, me_uid, me, thread_match, friend_match, all_threads) = {
         let s = store.read(cx);
         let me_uid = current_uid(s);
-        let tm = s.threads.iter().find(|t| t.id == person.uid).cloned();
-        let in_friends = s.friends.iter().any(|f| f.uid == person.uid);
+        let tm = s.threads.iter().find(|t| t.id == person.uid && !t.group).cloned();
+        let fm = s.friends.iter().find(|f| f.uid == person.uid).cloned();
         (
             s.lang(),
             palette(&s.shell_settings.theme),
             me_uid,
             s.me.clone(),
             tm,
-            in_friends,
+            fm,
             s.threads.clone(),
         )
     };
+    let is_friend_list = friend_match.is_some();
 
     let is_self = (!me_uid.is_empty() && person.uid == me_uid)
         || (!store.read(cx).my_uid.is_empty() && person.uid == store.read(cx).my_uid);
     let extra = ensure_person_extra(store, &person.uid, is_self, cx);
     let detail = extra.detail.as_ref();
+
+    let zalo_orig_name = if is_self {
+        String::new()
+    } else if let Some(d) = detail.filter(|x| !x.zalo_name.trim().is_empty()) {
+        d.zalo_name.trim().to_string()
+    } else if let Some(d) = detail.filter(|x| !x.name.trim().is_empty()) {
+        d.name.trim().to_string()
+    } else if let Some(fr) = friend_match.as_ref().filter(|f| !f.zalo_name.trim().is_empty()) {
+        fr.zalo_name.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let current_alias = if is_self {
+        String::new()
+    } else if let Some(al) = thread_match
+        .as_ref()
+        .map(|t| t.alias.trim())
+        .filter(|s| !s.is_empty())
+    {
+        al.to_string()
+    } else if let Some(th_name) = thread_match
+        .as_ref()
+        .map(|t| t.name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !zalo_orig_name.is_empty() && th_name != zalo_orig_name {
+            th_name.to_string()
+        } else {
+            String::new()
+        }
+    } else if let Some(fr) = friend_match.as_ref() {
+        let fnm = fr.name.trim();
+        let fzn = fr.zalo_name.trim();
+        if !fnm.is_empty() && !fzn.is_empty() && fnm != fzn {
+            fnm.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
 
     let display = if is_self {
         if !me.name.is_empty() {
@@ -3636,14 +3778,31 @@ pub fn render_person_card(
         } else {
             person.name.clone()
         }
-    } else if let Some(d) = detail.filter(|x| !x.name.is_empty()) {
-        d.name.clone()
+    } else if !current_alias.is_empty() {
+        current_alias.clone()
+    } else if !zalo_orig_name.is_empty() {
+        zalo_orig_name.clone()
     } else if let Some(th) = thread_match.as_ref().filter(|x| !x.name.is_empty()) {
         th.name.clone()
+    } else if let Some(fr) = friend_match.as_ref().filter(|x| !x.name.is_empty()) {
+        fr.name.clone()
     } else if !person.name.is_empty() {
         person.name.clone()
     } else {
         t(lang, "Người dùng Zalo", "Zalo User").to_string()
+    };
+
+    let show_zalo_subtitle = !is_self
+        && !current_alias.is_empty()
+        && !zalo_orig_name.is_empty()
+        && current_alias != zalo_orig_name;
+    // Chuẩn Zalo: khi xoá hết chữ trong ô sửa tên gợi nhớ thì hiển thị tên Zalo gốc làm placeholder.
+    let alias_placeholder = if !zalo_orig_name.is_empty() {
+        zalo_orig_name.clone()
+    } else if !display.is_empty() {
+        display.clone()
+    } else {
+        t(lang, "Nhập tên gợi nhớ…", "Enter nickname…").to_string()
     };
 
     let avatar = if is_self && !me.avatar.is_empty() {
@@ -3714,8 +3873,41 @@ pub fn render_person_card(
         .take(6)
         .collect();
 
+    let can_edit_alias = !is_self && !is_oa && !person.uid.is_empty();
+    let cur_pc_epoch = PERSON_POPUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let ph_init = alias_placeholder.clone();
+    let edit_state = window.use_keyed_state("pc-inline-edit-state", cx, |window, cx| {
+        let alias_input = cx.new(|cx| InputState::new(window, cx).placeholder(ph_init.clone()));
+        PersonCardEditState {
+            editing: false,
+            uid: String::new(),
+            epoch: cur_pc_epoch,
+            placeholder: ph_init,
+            alias_input,
+        }
+    });
+    if edit_state.read(cx).uid != person.uid || edit_state.read(cx).epoch != cur_pc_epoch {
+        let uid_now = person.uid.clone();
+        edit_state.update(cx, |st, _| {
+            st.editing = false;
+            st.uid = uid_now;
+            st.epoch = cur_pc_epoch;
+        });
+    }
+    if edit_state.read(cx).placeholder != alias_placeholder {
+        let inp = edit_state.read(cx).alias_input.clone();
+        let next_ph = alias_placeholder.clone();
+        inp.update(cx, |s, cx| {
+            s.set_placeholder(next_ph.clone(), window, cx);
+        });
+        edit_state.update(cx, |st, _| st.placeholder = next_ph);
+    }
+    let is_editing_alias = can_edit_alias && edit_state.read(cx).editing;
+
     let st_bg = store.clone();
     let st_close = store.clone();
+    let edit_state_close = edit_state.clone();
+    let edit_state_bg = edit_state.clone();
 
     // Cover full-bleed bo góc trên 13px — mặc định 192px, tự nới rộng xuống tới 240px khi ảnh bìa cao.
     let cover_box = if !cover.is_empty() {
@@ -3771,6 +3963,7 @@ pub fn render_person_card(
         .hover(|s| s.bg(hexa(0x000000, 0.72)))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
+            edit_state_close.update(cx, |st, _| st.editing = false);
             st_close.update(cx, |s, cx| {
                 s.person_card = None;
                 cx.notify();
@@ -3779,7 +3972,13 @@ pub fn render_person_card(
         .child(icon(IconKind::Close, 15.0, hex(0xffffff)));
 
     // Avatar + Tên + Badges
-    let av_click_u = avatar.clone();
+    let av_click_u = if is_self && !me.full_avatar.is_empty() {
+        me.full_avatar.clone()
+    } else if let Some(d) = detail.filter(|x| !x.full_avatar.is_empty()) {
+        d.full_avatar.clone()
+    } else {
+        avatar.clone()
+    };
     let st_avlb = store.clone();
     let mut badges = div().flex().flex_wrap().justify_center().gap(px(5.0));
     if is_online {
@@ -3870,6 +4069,225 @@ pub fn render_person_card(
     let max_card_w = (f32::from(vp.width) - 32.0).max(280.0);
     let max_card_h = (f32::from(vp.height) - 48.0).max(280.0);
 
+    // Hàng tên / tên gợi nhớ: chiều cao cố định `34px` ở cả 2 trạng thái View & Inline Edit
+    // (0px layout shift, nút sửa đặt ngay trên trường tên, Enter lưu / Esc huỷ, fade 150ms ease-out).
+    let name_stage: AnyElement = if is_editing_alias {
+        let inp_ent = edit_state.read(cx).alias_input.clone();
+        let inp_save = inp_ent.clone();
+        let inp_key = inp_ent.clone();
+        let es_cancel = edit_state.clone();
+        let es_save = edit_state.clone();
+        let es_key = edit_state.clone();
+        let st_cancel = store.clone();
+        let st_save = store.clone();
+        let st_key = store.clone();
+        let uid_save = person.uid.clone();
+        let uid_key = person.uid.clone();
+        div()
+            .w_full()
+            .h(px(34.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("pc-alias-inline-box")
+                    .w(px(308.0))
+                    .max_w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.accent)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "enter" if !inp_key.read(cx).is_composing() => {
+                                cx.stop_propagation();
+                                let val = inp_key.read(cx).value().trim().to_string();
+                                es_key.update(cx, |st, _| st.editing = false);
+                                social_actions::set_alias_for_uid_now(
+                                    st_key.clone(),
+                                    uid_key.clone(),
+                                    val,
+                                    cx,
+                                );
+                            }
+                            "escape" if !inp_key.read(cx).is_composing() => {
+                                cx.stop_propagation();
+                                es_key.update(cx, |st, _| st.editing = false);
+                                st_key.update(cx, |_, cx| cx.notify());
+                            }
+                            _ => {}
+                        }
+                    })
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&inp_ent)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .bg(gpui::transparent_black())
+                                .px(px(2.0))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("pc-alias-save")
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.accent2))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(t(lang, "Lưu (Enter)", "Save (Enter)")).build(w, cx)
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let val = inp_save.read(cx).value().trim().to_string();
+                                es_save.update(cx, |st, _| st.editing = false);
+                                social_actions::set_alias_for_uid_now(
+                                    st_save.clone(),
+                                    uid_save.clone(),
+                                    val,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Check, 12.5, pal.accent_ink)),
+                    )
+                    .child(
+                        div()
+                            .id("pc-alias-cancel")
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(t(lang, "Huỷ (Esc)", "Cancel (Esc)")).build(w, cx)
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                es_cancel.update(cx, |st, _| st.editing = false);
+                                st_cancel.update(cx, |_, cx| cx.notify());
+                            })
+                            .child(icon(IconKind::Close, 12.0, pal.muted)),
+                    )
+                    .with_animation(
+                        "pc-alias-edit-fade",
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(0.55 + 0.45 * delta),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let es_start = edit_state.clone();
+        let cur_disp = display.clone();
+        let st_start = store.clone();
+        let start_alias_edit = move |window: &mut Window, cx: &mut App| {
+            let inp = es_start.read(cx).alias_input.clone();
+            let v = cur_disp.clone();
+            inp.update(cx, |s, cx| {
+                s.set_value(v, window, cx);
+                s.focus(window, cx);
+            });
+            es_start.update(cx, |st, _| st.editing = true);
+            st_start.update(cx, |_, cx| cx.notify());
+        };
+        let start_alias_name = start_alias_edit.clone();
+        let start_alias_btn = start_alias_edit;
+        let show_edit_trigger = can_edit_alias || is_self;
+        div()
+            .w_full()
+            .h(px(34.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .when(show_edit_trigger, |el| el.child(div().w(px(24.0)).flex_shrink_0()))
+            .child(
+                div()
+                    .id("pc-name-trigger")
+                    .max_w(px(300.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(7.0))
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.text)
+                    .truncate()
+                    .when(can_edit_alias, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface2))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                start_alias_name(window, cx);
+                            })
+                    })
+                    .child(display.clone()),
+            )
+            .when(can_edit_alias, |el| {
+                el.child(
+                    div()
+                        .id("pc-alias-edit-btn")
+                        .size(px(24.0))
+                        .rounded(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(t(lang, "Đổi tên gợi nhớ", "Edit nickname")).build(w, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            start_alias_btn(window, cx);
+                        })
+                        .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                )
+            })
+            .when(is_self, |el| {
+                el.child(
+                    div()
+                        .id("pc-self-name-edit")
+                        .size(px(24.0))
+                        .rounded(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(t(lang, "Chỉnh sửa hồ sơ", "Edit profile")).build(w, cx)
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            st_self_name_ed.update(cx, |s, cx| {
+                                s.person_card = None;
+                                s.profile_modal_open = true;
+                                cx.notify();
+                            });
+                        })
+                        .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                )
+            })
+            .into_any_element()
+    };
+
     // Phần thân cuộn bên trong cùng container với `cover_box` để avatar `mt(-44px)` nổi ĐÈ LÊN TRÊN nền bìa.
     let mut scroll = div()
         .px(px(18.0))
@@ -3886,43 +4304,20 @@ pub fn render_person_card(
                 .items_center()
                 .gap(px(8.0))
                 .child(av_stage)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(17.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(pal.text)
-                                .child(display.clone()),
-                        )
-                        .when(is_self, |el| {
-                            el.child(
-                                div()
-                                    .id("pc-self-name-edit")
-                                    .size(px(26.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface2)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.surface3))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        st_self_name_ed.update(cx, |s, cx| {
-                                            s.person_card = None;
-                                            s.profile_modal_open = true;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(icon(IconKind::Edit, 13.0, pal.muted)),
-                            )
-                        }),
-                )
+                .child(name_stage)
+                .when(show_zalo_subtitle, |el| {
+                    el.child(
+                        div()
+                            .mt(px(-4.0))
+                            .text_size(px(12.0))
+                            .text_color(pal.muted)
+                            .text_center()
+                            .child(format!(
+                                "{}: {zalo_orig_name}",
+                                t(lang, "Tên Zalo", "Zalo name")
+                            )),
+                    )
+                })
                 .child(badges)
                 .when(!bio.is_empty(), |el| {
                     el.child(
@@ -4698,6 +5093,7 @@ pub fn render_person_card(
         "person-card-backdrop",
         pal,
         move |_, cx| {
+            edit_state_bg.update(cx, |st, _| st.editing = false);
             st_bg.update(cx, |s, cx| {
                 s.person_card = None;
                 cx.notify();
@@ -4710,6 +5106,21 @@ pub fn render_person_card(
 // ---------------------------------------------------------------------------
 // GroupCard Modal (View 1: Overview, View 2: Settings, View 3: Members)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupEditField {
+    Name,
+    Desc,
+}
+
+struct GroupCardEditState {
+    editing: Option<GroupEditField>,
+    gid: String,
+    epoch: u64,
+    lang: Lang,
+    name_input: Entity<InputState>,
+    desc_input: Entity<InputState>,
+}
 
 pub fn render_group_card(
     store: &Entity<AppStore>,
@@ -4785,6 +5196,63 @@ pub fn render_group_card(
         api::GroupSettings::default()
     };
     let can_edit_meta = is_admin || !gs.block_name;
+    let gdesc = if group_matched {
+        group.desc.trim().to_string()
+    } else {
+        String::new()
+    };
+    let cur_gc_epoch = GROUP_POPUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let gc_edit_state = window.use_keyed_state("gc-inline-edit-state", cx, |window, cx| {
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, "Nhập tên nhóm…", "Enter group name…"))
+        });
+        let desc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, "Nhập mô tả nhóm…", "Enter group description…"))
+        });
+        GroupCardEditState {
+            editing: None,
+            gid: String::new(),
+            epoch: cur_gc_epoch,
+            lang,
+            name_input,
+            desc_input,
+        }
+    });
+    if gc_edit_state.read(cx).gid != gid
+        || gc_edit_state.read(cx).epoch != cur_gc_epoch
+        || in_settings
+        || in_members
+    {
+        let gid_now = gid.clone();
+        gc_edit_state.update(cx, |st, _| {
+            st.editing = None;
+            st.gid = gid_now;
+            st.epoch = cur_gc_epoch;
+        });
+    }
+    if gc_edit_state.read(cx).lang != lang {
+        let (ni, di) = {
+            let st = gc_edit_state.read(cx);
+            (st.name_input.clone(), st.desc_input.clone())
+        };
+        ni.update(cx, |s, cx| {
+            s.set_placeholder(t(lang, "Nhập tên nhóm…", "Enter group name…"), window, cx);
+        });
+        di.update(cx, |s, cx| {
+            s.set_placeholder(
+                t(lang, "Nhập mô tả nhóm…", "Enter group description…"),
+                window,
+                cx,
+            );
+        });
+        gc_edit_state.update(cx, |st, _| st.lang = lang);
+    }
+    let editing_field = if can_edit_meta && !in_settings && !in_members {
+        gc_edit_state.read(cx).editing
+    } else {
+        None
+    };
 
     let close_popup = |st: &Entity<AppStore>, cx: &mut App| {
         st.update(cx, |s, cx| {
@@ -5353,6 +5821,7 @@ pub fn render_group_card(
         // Nhóm KHÔNG có ảnh bìa — tuyệt đối không lấy avatar nhóm/thành viên làm hình nền.
         let gc_cover = render_clean_header_gradient(pal, 96.0);
         let st_cl_cov = st_cl.clone();
+        let gc_ed_close = gc_edit_state.clone();
         let gc_close_btn = div()
             .id("gc-close-btn")
             .absolute()
@@ -5368,9 +5837,455 @@ pub fn render_group_card(
             .hover(|s| s.bg(hexa(0x000000, 0.68)))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
+                gc_ed_close.update(cx, |e, _| e.editing = None);
                 close_popup(&st_cl_cov, cx);
             })
             .child(icon(IconKind::Close, 15.0, hex(0xffffff)));
+
+        let can_edit_inline = can_edit_meta && !gid.is_empty();
+
+        // 1. Hàng Tên nhóm: chiều cao cố định 34px ở cả View & Inline Edit (0px layout shift).
+        let gc_name_row: AnyElement = if editing_field == Some(GroupEditField::Name) {
+            let n_inp = gc_edit_state.read(cx).name_input.clone();
+            let n_save = n_inp.clone();
+            let n_key = n_inp.clone();
+            let es_cancel = gc_edit_state.clone();
+            let es_save = gc_edit_state.clone();
+            let es_key = gc_edit_state.clone();
+            let st_cancel = store.clone();
+            let st_save = store.clone();
+            let st_key = store.clone();
+            let gid_save = gid.clone();
+            let gid_key = gid.clone();
+            let cur_desc_save = gdesc.clone();
+            let cur_desc_key = gdesc.clone();
+            div()
+                .w_full()
+                .h(px(34.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("gc-name-inline-box")
+                        .w(px(316.0))
+                        .max_w_full()
+                        .h(px(34.0))
+                        .px(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "enter" if !n_key.read(cx).is_composing() => {
+                                    cx.stop_propagation();
+                                    let new_name = n_key.read(cx).value().trim().to_string();
+                                    if !new_name.is_empty() {
+                                        es_key.update(cx, |st, _| st.editing = None);
+                                        social_actions::update_group_info_now(
+                                            st_key.clone(),
+                                            gid_key.clone(),
+                                            new_name,
+                                            if cur_desc_key.is_empty() {
+                                                None
+                                            } else {
+                                                Some(cur_desc_key.clone())
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }
+                                "escape" if !n_key.read(cx).is_composing() => {
+                                    cx.stop_propagation();
+                                    es_key.update(cx, |st, _| st.editing = None);
+                                    st_key.update(cx, |_, cx| cx.notify());
+                                }
+                                _ => {}
+                            }
+                        })
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&n_inp)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .bg(gpui::transparent_black())
+                                    .px(px(2.0))
+                                    .small(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("gc-name-save")
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .bg(pal.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent2))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(t(lang, "Lưu (Enter)", "Save (Enter)"))
+                                        .build(w, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let new_name = n_save.read(cx).value().trim().to_string();
+                                    if !new_name.is_empty() {
+                                        es_save.update(cx, |st, _| st.editing = None);
+                                    }
+                                    social_actions::update_group_info_now(
+                                        st_save.clone(),
+                                        gid_save.clone(),
+                                        new_name,
+                                        if cur_desc_save.is_empty() {
+                                            None
+                                        } else {
+                                            Some(cur_desc_save.clone())
+                                        },
+                                        cx,
+                                    );
+                                })
+                                .child(icon(IconKind::Check, 12.5, pal.accent_ink)),
+                        )
+                        .child(
+                            div()
+                                .id("gc-name-cancel")
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(t(lang, "Huỷ (Esc)", "Cancel (Esc)")).build(w, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    es_cancel.update(cx, |st, _| st.editing = None);
+                                    st_cancel.update(cx, |_, cx| cx.notify());
+                                })
+                                .child(icon(IconKind::Close, 12.0, pal.muted)),
+                        )
+                        .with_animation(
+                            "gc-name-edit-fade",
+                            Animation::new(Duration::from_millis(150))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| el.opacity(0.55 + 0.45 * delta),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let es_start = gc_edit_state.clone();
+            let cur_name = gname.clone();
+            let st_start = store.clone();
+            let start_name_edit = move |window: &mut Window, cx: &mut App| {
+                let n_inp = es_start.read(cx).name_input.clone();
+                let nv = cur_name.clone();
+                n_inp.update(cx, |s, cx| {
+                    s.set_value(nv, window, cx);
+                    s.focus(window, cx);
+                });
+                es_start.update(cx, |st, _| st.editing = Some(GroupEditField::Name));
+                st_start.update(cx, |_, cx| cx.notify());
+            };
+            let start_name_text = start_name_edit.clone();
+            let start_name_btn = start_name_edit;
+            div()
+                .w_full()
+                .h(px(34.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .when(can_edit_inline, |el| el.child(div().w(px(24.0)).flex_shrink_0()))
+                .child(
+                    div()
+                        .id("gc-name-trigger")
+                        .max_w(px(280.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(7.0))
+                        .text_size(px(16.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.text)
+                        .truncate()
+                        .when(can_edit_inline, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface2))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    start_name_text(window, cx);
+                                })
+                        })
+                        .child(gname.clone()),
+                )
+                .when(can_edit_inline, |el| {
+                    el.child(
+                        div()
+                            .id("gc-name-edit-btn")
+                            .size(px(24.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(t(lang, "Đổi tên nhóm", "Edit group name"))
+                                    .build(w, cx)
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                start_name_btn(window, cx);
+                            })
+                            .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                    )
+                })
+                .into_any_element()
+        };
+
+        // 2. Hàng Mô tả nhóm: chiều cao cố định 30px ở cả View & Inline Edit (0px layout shift).
+        let gc_desc_row: Option<AnyElement> = if editing_field == Some(GroupEditField::Desc) {
+            let d_inp = gc_edit_state.read(cx).desc_input.clone();
+            let d_save = d_inp.clone();
+            let d_key = d_inp.clone();
+            let es_cancel = gc_edit_state.clone();
+            let es_save = gc_edit_state.clone();
+            let es_key = gc_edit_state.clone();
+            let st_cancel = store.clone();
+            let st_save = store.clone();
+            let st_key = store.clone();
+            let gid_save = gid.clone();
+            let gid_key = gid.clone();
+            let cur_name_save = gname.clone();
+            let cur_name_key = gname.clone();
+            Some(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("gc-desc-inline-box")
+                            .w(px(316.0))
+                            .max_w_full()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.accent)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "enter" if !d_key.read(cx).is_composing() => {
+                                        cx.stop_propagation();
+                                        let new_desc = d_key.read(cx).value().trim().to_string();
+                                        es_key.update(cx, |st, _| st.editing = None);
+                                        social_actions::update_group_info_now(
+                                            st_key.clone(),
+                                            gid_key.clone(),
+                                            cur_name_key.clone(),
+                                            Some(new_desc),
+                                            cx,
+                                        );
+                                    }
+                                    "escape" if !d_key.read(cx).is_composing() => {
+                                        cx.stop_propagation();
+                                        es_key.update(cx, |st, _| st.editing = None);
+                                        st_key.update(cx, |_, cx| cx.notify());
+                                    }
+                                    _ => {}
+                                }
+                            })
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&d_inp)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .bg(gpui::transparent_black())
+                                        .px(px(2.0))
+                                        .small(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("gc-desc-save")
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.accent2))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(t(lang, "Lưu (Enter)", "Save (Enter)"))
+                                            .build(w, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let new_desc = d_save.read(cx).value().trim().to_string();
+                                        es_save.update(cx, |st, _| st.editing = None);
+                                        social_actions::update_group_info_now(
+                                            st_save.clone(),
+                                            gid_save.clone(),
+                                            cur_name_save.clone(),
+                                            Some(new_desc),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Check, 11.5, pal.accent_ink)),
+                            )
+                            .child(
+                                div()
+                                    .id("gc-desc-cancel")
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(t(lang, "Huỷ (Esc)", "Cancel (Esc)"))
+                                            .build(w, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        es_cancel.update(cx, |st, _| st.editing = None);
+                                        st_cancel.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .child(icon(IconKind::Close, 11.0, pal.muted)),
+                            )
+                            .with_animation(
+                                "gc-desc-edit-fade",
+                                Animation::new(Duration::from_millis(150))
+                                    .with_easing(ease_out_quint()),
+                                |el, delta| el.opacity(0.55 + 0.45 * delta),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if !gdesc.is_empty() || can_edit_inline {
+            let es_start = gc_edit_state.clone();
+            let cur_desc = gdesc.clone();
+            let st_start = store.clone();
+            let start_desc_edit = move |window: &mut Window, cx: &mut App| {
+                let d_inp = es_start.read(cx).desc_input.clone();
+                let dv = cur_desc.clone();
+                d_inp.update(cx, |s, cx| {
+                    s.set_value(dv, window, cx);
+                    s.focus(window, cx);
+                });
+                es_start.update(cx, |st, _| st.editing = Some(GroupEditField::Desc));
+                st_start.update(cx, |_, cx| cx.notify());
+            };
+            let start_desc_text = start_desc_edit.clone();
+            let start_desc_btn = start_desc_edit;
+            let is_placeholder = gdesc.is_empty();
+            let desc_label = if is_placeholder {
+                t(lang, "Thêm mô tả nhóm…", "Add group description…").to_string()
+            } else {
+                gdesc.clone()
+            };
+            Some(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .when(can_edit_inline, |el| el.child(div().w(px(22.0)).flex_shrink_0()))
+                    .child(
+                        div()
+                            .id("gc-desc-trigger")
+                            .max_w(px(286.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.5))
+                            .text_color(if is_placeholder { pal.faint } else { pal.text2 })
+                            .truncate()
+                            .when(can_edit_inline, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface2))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        start_desc_text(window, cx);
+                                    })
+                            })
+                            .child(desc_label),
+                    )
+                    .when(can_edit_inline, |el| {
+                        el.child(
+                            div()
+                                .id("gc-desc-edit-btn")
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(t(
+                                        lang,
+                                        "Chỉnh sửa mô tả nhóm",
+                                        "Edit group description",
+                                    ))
+                                    .build(w, cx)
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    start_desc_btn(window, cx);
+                                })
+                                .child(icon(IconKind::Edit, 11.5, pal.muted)),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let gc_identity_block: AnyElement = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .child(gc_name_row)
+            .when_some(gc_desc_row, |el, row| el.child(row))
+            .when(total > 0, |el| {
+                el.child(
+                    div()
+                        .pt(px(2.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.muted)
+                        .child(format!("{total} {}", t(lang, "thành viên", "members"))),
+                )
+            })
+            .into_any_element();
 
         let vp_g = window.viewport_size();
         let gc_scroll_max = (f32::from(vp_g.height) - 48.0).max(240.0);
@@ -5390,22 +6305,7 @@ pub fn render_group_card(
                     .items_center()
                     .gap(px(6.0))
                     .child(av_box)
-                    .child(
-                        div()
-                            .text_size(px(16.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(pal.text)
-                            .text_center()
-                            .child(gname.clone()),
-                    )
-                    .when(total > 0, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(pal.muted)
-                                .child(format!("{total} {}", t(lang, "thành viên", "members"))),
-                        )
-                    }),
+                    .child(gc_identity_block),
             )
             .child(
                 div()
@@ -5693,10 +6593,14 @@ pub fn render_group_card(
         .flex_col()
         .child(card_inner);
 
+    let gc_ed_bg = gc_edit_state.clone();
     modal_backdrop(
         "group-card-backdrop",
         pal,
-        move |_, cx| close_popup(&st_bg, cx),
+        move |_, cx| {
+            gc_ed_bg.update(cx, |e, _| e.editing = None);
+            close_popup(&st_bg, cx);
+        },
         card,
     )
 }

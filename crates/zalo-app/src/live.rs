@@ -285,8 +285,11 @@ async fn session_loop(
                     Some((cmd, sub, body)) => {
                         // Lệnh từ UI (vd. requestOldReactions, requestOldMessages): nếu là lệnh
                         // queue có `reqId` thì đăng ký vào `pending_queues` để tự kéo trang tiếp
-                        // khi server trả `more: 1`. Socket đứt -> thoát session_loop để reconnect sạch.
-                        register_pending_queue(&mut pending_queues, cmd, sub, &body);
+                        // khi server trả `more: 1`. Nếu cùng `(cmd, sub)` đang phân trang dở thì
+                        // bỏ qua gói `first: true` trùng để không ghi đè cursor `_q_{cmd}_{sub}`.
+                        if !register_pending_queue(&mut pending_queues, cmd, sub, &body) {
+                            continue;
+                        }
                         if let Err(e) = conn.send_cmd(cmd, sub, &body).await {
                             eprintln!("[live] gửi lệnh cmd={cmd} sub={sub} lỗi: {e}");
                             break Outcome::Closed { received };
@@ -406,26 +409,35 @@ struct QueueReq {
     sub: u8,
     page: u32,
     last_id: String,
+    updated_at: Instant,
 }
 
 const MAX_QUEUE_PAGES: u32 = 25;
+/// Queue tin nhắn offline 1-1 (`510`), nhóm (`511`) và OA (`512..=529`):
+/// sau khi tắt máy qua đêm ở tài khoản nhiều nhóm đông người có thể vượt xa 25 trang
+/// (~250–500 tin), nên cần trần phân trang rộng tương đương queue cảm xúc để không cắt sớm.
+const MAX_MSG_QUEUE_PAGES: u32 = 150;
 /// Queue cảm xúc lịch sử (`cmd 610` 1-1 / `cmd 611` nhóm) chứa nhiều lượt thả cảm xúc nhỏ trên
 /// mọi nhóm/hội thoại nên cần trần phân trang rộng hơn để không bị cắt sớm sau khi đồng bộ mới.
 const MAX_REACTION_QUEUE_PAGES: u32 = 150;
+/// Cửa sổ chống gửi trùng `first: true` khi cùng `(cmd, sub)` đang phân trang dở.
+const QUEUE_INFLIGHT_DEDUP_SECS: u64 = 15;
 
 /// Đăng ký một lệnh queue gửi qua `ws_out` (500..=599 cho tin nhắn/OA, 610/611 cho reaction)
 /// vào `pending_queues` để `next_queue_page` tự phân trang nếu server trả `more: 1`.
+/// Trả về `false` nếu cùng `(cmd, sub)` đang phân trang dở trong cửa sổ dedup để tránh gửi trùng
+/// làm ghi đè cursor `_q_{cmd}_{sub}`.
 fn register_pending_queue(
     pending: &mut std::collections::HashMap<String, QueueReq>,
     cmd: u16,
     sub: u8,
     body: &str,
-) {
+) -> bool {
     if !((500..=599).contains(&cmd) || matches!(cmd, 610 | 611)) {
-        return;
+        return true;
     }
     let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return;
+        return true;
     };
     let req_id = id_str(
         v.get("req_id")
@@ -434,7 +446,20 @@ fn register_pending_queue(
             .or_else(|| v.pointer("/data/reqId")),
     );
     if req_id.is_empty() {
-        return;
+        return true;
+    }
+    let qkey = format!("_q_{cmd}_{sub}");
+    let is_first = v
+        .get("first")
+        .or_else(|| v.pointer("/data/first"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if is_first {
+        if let Some(active) = pending.get(&qkey) {
+            if active.updated_at.elapsed() < Duration::from_secs(QUEUE_INFLIGHT_DEDUP_SECS) {
+                return false;
+            }
+        }
     }
     let last_id = {
         let lid = id_str(v.get("lastId").or_else(|| v.pointer("/data/lastId")));
@@ -449,9 +474,11 @@ fn register_pending_queue(
         sub,
         page: 0,
         last_id,
+        updated_at: Instant::now(),
     };
-    pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
+    pending.insert(qkey, req.clone());
     pending.insert(req_id, req);
+    true
 }
 
 /// Mở các queue server yêu cầu (`qCmds`/`ctrl_qCmds`) để nhận push realtime.
@@ -532,15 +559,26 @@ async fn open_queues(
                 sub,
                 page: 0,
                 last_id: "1".to_string(),
+                updated_at: Instant::now(),
             };
             pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
             pending.insert(req_id, req);
         }
         match conn.send_cmd(cmd, sub, &body.to_string()).await {
-            Ok(()) => eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}"),
+            Ok(()) => {
+                if (510..=529).contains(&cmd) {
+                    core.note_old_msg_requested(cmd);
+                }
+                eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}");
+            }
             Err(e) => eprintln!("[live] mở queue {name} lỗi: {e}"),
         }
     }
+    // Giải phóng ngay các `syncId` mồ côi còn sót từ lần bị kill/crash trước đó (không chặn Tokio worker).
+    let core_orphan = core.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        crate::sync::release_orphaned_sync_ids(&core_orphan);
+    }));
 }
 
 /// Kiểm tra phản hồi queue WS có `more: 1/true` + `lastActionId` mới hay không; nếu có,
@@ -581,6 +619,7 @@ fn next_queue_page(
                 sub: hdr_sub,
                 page: 0,
                 last_id: "1".to_string(),
+                updated_at: Instant::now(),
             })
         })
     } else {
@@ -588,6 +627,8 @@ fn next_queue_page(
     }?;
     let max_pages = if matches!(prev.cmd, 610 | 611) {
         MAX_REACTION_QUEUE_PAGES
+    } else if (510..=529).contains(&prev.cmd) {
+        MAX_MSG_QUEUE_PAGES
     } else {
         MAX_QUEUE_PAGES
     };
@@ -615,7 +656,16 @@ fn next_queue_page(
         })
         .cloned()
         .or_else(|| {
-            for key in ["reacts", "reactGroups"] {
+            for key in [
+                "msgs",
+                "groupMsgs",
+                "pageMsgs",
+                "oaMsgs",
+                "znsMsgs",
+                "officialMsgs",
+                "reacts",
+                "reactGroups",
+            ] {
                 if let Some(last_item) = data
                     .get(key)
                     .and_then(|x| x.as_array())
@@ -664,6 +714,7 @@ fn next_queue_page(
         sub: prev.sub,
         page: prev.page + 1,
         last_id: last_action_id,
+        updated_at: Instant::now(),
     };
     pending.insert(format!("_q_{}_{}", prev.cmd, prev.sub), next_req.clone());
     pending.insert(next_req_id, next_req);
@@ -729,6 +780,18 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
         eprintln!(
             "[wsdbg] cmd={cmd} sub={sub} keys={keys:?} msgs={msgs} groupMsgs={group_msgs} pageMsgs={page_msgs} more={more} {shape}"
         );
+        if matches!(cmd, 601 | 603)
+            || data.and_then(|d| d.get("controls")).is_some()
+            || data.and_then(|d| d.get("groupEvents")).is_some()
+        {
+            let preview: String = data
+                .map(|d| d.to_string())
+                .unwrap_or_default()
+                .chars()
+                .take(420)
+                .collect();
+            eprintln!("[wsdbg-detail] cmd={cmd} sub={sub} data={preview}");
+        }
     }
     let Some(data) = v.get("data") else {
         return;
@@ -758,6 +821,19 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     let ws_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0);
     if ws_cmd == 617 {
         core.emit("friends-changed", json!({ "source": "ws_617" }));
+    }
+    // Sự kiện nhóm realtime qua WS (cmd 601 & 603: thêm/xóa thành viên, rời nhóm, đổi tên/mô tả/ảnh nhóm, cài đặt nhóm).
+    if matches!(ws_cmd, 601 | 603) {
+        if let Some(ev) = parse_group_event(data) {
+            dispatch_group_event(core, &effective_me_uid, &ev, if ws_cmd == 601 { "ws_601" } else { "ws_603" });
+        }
+    }
+    if let Some(arr) = data.get("groupEvents").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(ev) = parse_group_event(item) {
+                dispatch_group_event(core, &effective_me_uid, &ev, "group_events");
+            }
+        }
     }
     // Sự kiện đồng bộ Cloud / My Documents realtime qua WS (cmd 620 `CLOUD.PUSH`: add/remove/del_thread/temp).
     if ws_cmd == 620 {
@@ -789,14 +865,39 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     }
 
     // Upload asyncfile xong: server đẩy `file_done` (url) qua controls.
-    // Trả fileUrl cho `send_file` đang chờ rồi bắn event cho UI.
+    // Đồng bộ realtime đổi tên gợi nhớ (alias) / kết bạn từ điện thoại hoặc thiết bị khác.
     if let Some(controls) = data.get("controls").and_then(|x| x.as_array()) {
         for c in controls {
-            let Some(content) = c.get("content") else { continue };
+            let content_owned = match c.get("content") {
+                Some(Value::String(s)) => parse_jsonish(s).unwrap_or(Value::Null),
+                Some(v) => v.clone(),
+                None => continue,
+            };
+            let content = &content_owned;
             let act_type = content
                 .get("act_type")
+                .or_else(|| content.get("act"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
+            if let Some((uid, alias, needs_refresh)) = extract_alias_control(content) {
+                if !uid.is_empty() {
+                    core.update_alias_cache_entry(&uid, &alias);
+                }
+                core.emit(
+                    "alias-changed",
+                    json!({
+                        "uid": uid,
+                        "alias": alias,
+                        "refresh": needs_refresh,
+                        "source": act_type,
+                    }),
+                );
+                continue;
+            }
+            if let Some(ev) = parse_group_event(content) {
+                dispatch_group_event(core, &effective_me_uid, &ev, act_type);
+                continue;
+            }
             if act_type.contains("friend")
                 || act_type == "add_friend"
                 || act_type == "accept_friend"
@@ -806,29 +907,39 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 core.emit("friends-changed", json!({ "source": act_type }));
                 continue;
             }
-            if act_type != "file_done" {
-                continue;
-            }
-            let file_id = content
-                .get("fileId")
-                .map(|x| match x {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            let url = content
-                .pointer("/data/url")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            if file_id.is_empty() || url.is_empty() {
-                continue;
-            }
-            if let Ok(mut map) = AppCore::lock(&core.upload_waiters) {
-                if let Some(tx) = map.remove(&file_id) {
-                    let _ = tx.send(url.clone());
+            if act_type == "online_status" {
+                let d = content
+                    .get("data")
+                    .and_then(|x| {
+                        x.as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .or_else(|| Some(x.clone()))
+                    })
+                    .unwrap_or(Value::Null);
+                let uid = id_str(d.get("uid").or_else(|| d.get("userId")));
+                let last = d
+                    .get("lastOnline")
+                    .or_else(|| d.get("lastActionTime"))
+                    .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+                    .unwrap_or(0);
+                if !uid.is_empty() {
+                    core.emit(
+                        "chat-event",
+                        json!({"type": "presence", "thread_id": uid, "last_online": last}),
+                    );
                 }
+                continue;
             }
+            if act_type != "file_done" {
+                if std::env::var("ZALUX_WS_DEBUG").as_deref() == Ok("1") && !act_type.is_empty() {
+                    eprintln!("[ws-control] unhandled act_type={act_type} content={content}");
+                }
+                continue;
+            }
+            let Some((file_id, url)) = extract_file_done_fields(content) else {
+                continue;
+            };
+            core.resolve_upload_file_done(&file_id, url.clone());
             core.emit("upload-attachment", json!({"fileId": file_id, "url": url}));
         }
     }
@@ -1164,40 +1275,50 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             if msg_type == "chat.delete" {
                 let ids = deleted_ids_from_content(&content_json);
                 if !ids.is_empty() {
-                    core.db.delete_messages_by_ids(&ids);
-                    // Nhóm: msgKey `group/<gid>` hoặc idTo thuộc registry -> idTo = gid.
+                    let (_, mut target_threads) = core.db.delete_messages_by_ids_with_threads(&ids);
+                    // Nhóm: msgKey `group/<gid>`, bucket Group, hoặc idTo thuộc registry -> idTo = gid.
                     // 1-1 / Cloud: khi chính mình xoá từ thiết bị khác (uidFrom=="0" hoặc uidFrom==me_uid)
-                    // thì thread đích là `idTo` (hoặc `destId`/`uidTo` trong payload mảng `chat.delete`).
+                    // thì thread đích là `idTo` (hoặc `destId`/`uidTo` trong payload `chat.delete`).
                     let del_key = s("msgKey");
                     let from_is_me = is_me(&from);
-                    let mut delete_thread =
-                        if del_key.starts_with("group/") || (!to.is_empty() && core.is_group(&to))
-                        {
-                            crate::chat::normalize_group_id(if del_key.is_empty() {
-                                &to
-                            } else {
-                                &del_key
-                            })
-                        } else if from_is_me {
-                            to.clone()
+                    let mut delete_thread = if bucket == MsgBucket::Group
+                        || del_key.starts_with("group/")
+                        || (!to.is_empty() && core.is_group(&to))
+                    {
+                        crate::chat::normalize_group_id(if del_key.is_empty() {
+                            &to
                         } else {
-                            from.clone()
-                        };
+                            &del_key
+                        })
+                    } else if from_is_me {
+                        to.clone()
+                    } else {
+                        from.clone()
+                    };
                     if delete_thread.is_empty()
                         || delete_thread == "0"
                         || (!effective_me_uid.is_empty() && delete_thread == effective_me_uid)
                     {
-                        if let Some(dest) = delete_target_thread_from_content(&content_json) {
+                        if let Some(dest) =
+                            delete_target_thread_from_content(&content_json, &effective_me_uid)
+                        {
                             delete_thread = dest;
                         }
                     }
-                    if !delete_thread.is_empty() && delete_thread != "0" {
-                        core.db.refresh_conversation_last(&delete_thread);
+                    if !delete_thread.is_empty()
+                        && delete_thread != "0"
+                        && (effective_me_uid.is_empty() || delete_thread != effective_me_uid)
+                        && !target_threads.iter().any(|t| t == &delete_thread)
+                    {
+                        target_threads.push(delete_thread);
+                    }
+                    for dtid in target_threads {
+                        core.db.refresh_conversation_last(&dtid);
                         core.emit(
                             "chat-event",
                             json!({
                                 "type": "delete",
-                                "thread_id": delete_thread,
+                                "thread_id": dtid,
                                 "ids": ids,
                             }),
                         );
@@ -1407,9 +1528,10 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 }
             }
             if mine {
-                // Tin trả lời đồng bộ từ thiết bị khác của chính mình: TUYỆT ĐỐI không tăng unread
-                // và xoá luôn số chưa đọc cục bộ trên hội thoại đó.
-                core.db.mark_thread_read(&thread);
+                // Tin trả lời đồng bộ từ thiết bị khác của chính mình: TUYỆT ĐỐI không tăng unread,
+                // nhưng chỉ xoá số chưa đọc cục bộ khi tin này là tin mới nhất (`ts >= last_ts`),
+                // tránh replay `cmd 510/511` đẩy lại tin cũ của mình làm xoá unread của tin mới hơn.
+                core.db.mark_thread_read_if_latest(&thread, ts);
             }
             if !inserted {
                 continue;
@@ -1477,15 +1599,16 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 continue;
             }
             let last_msg_id = id_str(cu.get("lastMsgId").or_else(|| cu.get("msgId")));
-            core.db.mark_thread_read(&tid);
-            core.emit(
-                "chat-event",
-                json!({
-                    "type": "clear_unread",
-                    "thread_id": tid,
-                    "last_msg_id": last_msg_id,
-                }),
-            );
+            if core.db.apply_read_watermark(&tid, &last_msg_id) {
+                core.emit(
+                    "chat-event",
+                    json!({
+                        "type": "clear_unread",
+                        "thread_id": tid,
+                        "last_msg_id": last_msg_id,
+                    }),
+                );
+            }
         }
     }
     let now_ts = std::time::SystemTime::now()
@@ -1729,36 +1852,493 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         );
                     }
                 }
-                _ => {}
-            }
-        }
-    }
-    // `controls[]` cũng có thể chứa `content.act == "online_status"`.
-    if let Some(arr) = data.get("controls").and_then(|x| x.as_array()) {
-        for c in arr {
-            let Some(content) = c.get("content") else {
-                continue;
-            };
-            if content.get("act").and_then(|x| x.as_str()) == Some("online_status") {
-                let d = content
-                    .get("data")
-                    .and_then(|x| x.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).or_else(|| Some(x.clone())))
-                    .unwrap_or(Value::Null);
-                let uid = id_str(d.get("uid").or_else(|| d.get("userId")));
-                let last = d
-                    .get("lastOnline")
-                    .or_else(|| d.get("lastActionTime"))
-                    .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
-                    .unwrap_or(0);
-                if !uid.is_empty() {
-                    core.emit(
-                        "chat-event",
-                        json!({"type": "presence", "thread_id": uid, "last_online": last}),
-                    );
+                _ => {
+                    if let Some((uid, alias, needs_refresh)) = extract_alias_control(a) {
+                        if !uid.is_empty() {
+                            core.update_alias_cache_entry(&uid, &alias);
+                        }
+                        core.emit(
+                            "alias-changed",
+                            json!({
+                                "uid": uid,
+                                "alias": alias,
+                                "refresh": needs_refresh,
+                                "source": act_type,
+                            }),
+                        );
+                    } else if let Some(ev) = parse_group_event(a) {
+                        dispatch_group_event(core, &effective_me_uid, &ev, act_type);
+                    }
                 }
             }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedGroupEvent {
+    group_id: String,
+    act: String,
+    name: String,
+    desc: String,
+    avatar: String,
+    total_member: i64,
+    source_id: String,
+    update_members: Vec<(String, String)>,
+    ts: i64,
+}
+
+/// Nhận diện sự kiện nhóm realtime (cmd 603, `groupEvents[]`, `controls[]`: thêm/xóa thành viên,
+/// rời nhóm, đổi tên, đổi mô tả `desc`, đổi ảnh đại diện, bổ nhiệm phó nhóm, cài đặt nhóm…).
+fn parse_group_event(node: &Value) -> Option<ParsedGroupEvent> {
+    let outer_act = node
+        .get("act_type")
+        .or_else(|| node.get("act"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let parsed_data = node
+        .get("data")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .or_else(|| Some(x.clone()))
+        })
+        .unwrap_or(Value::Null);
+    let inner_act = parsed_data
+        .get("act")
+        .or_else(|| parsed_data.get("act_type"))
+        .or_else(|| parsed_data.get("type"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let act = if !inner_act.is_empty() && inner_act != "group_event" {
+        inner_act
+    } else if !outer_act.is_empty() {
+        outer_act
+    } else {
+        String::new()
+    };
+
+    let raw_gid = {
+        let a = id_str(
+            parsed_data
+                .get("groupId")
+                .or_else(|| parsed_data.get("grid"))
+                .or_else(|| parsed_data.get("group_id")),
+        );
+        if !a.is_empty() {
+            a
+        } else {
+            id_str(
+                node.get("groupId")
+                    .or_else(|| node.get("grid"))
+                    .or_else(|| node.get("group_id")),
+            )
+        }
+    };
+    let gid = crate::chat::normalize_group_id(&raw_gid);
+    if gid.is_empty() || gid == "0" {
+        return None;
+    }
+
+    let mut update_members: Vec<(String, String)> = Vec::new();
+    'member_keys: for key in ["updateMembers", "members", "memList", "memberIds"] {
+        for src in [&parsed_data, node] {
+            if let Some(arr) = src.get(key).and_then(Value::as_array) {
+                for m in arr {
+                    let (uid, dname) = match m {
+                        Value::String(s) => (s.trim().to_string(), String::new()),
+                        Value::Number(n) => (n.to_string(), String::new()),
+                        _ => (
+                            id_str(
+                                m.get("id")
+                                    .or_else(|| m.get("uid"))
+                                    .or_else(|| m.get("userId")),
+                            ),
+                            m.get("dName")
+                                .or_else(|| m.get("displayName"))
+                                .or_else(|| m.get("zaloName"))
+                                .or_else(|| m.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string(),
+                        ),
+                    };
+                    if !uid.is_empty() || !dname.is_empty() {
+                        if !update_members.iter().any(|(u, _)| !uid.is_empty() && u == &uid) {
+                            update_members.push((uid, dname));
+                        }
+                    }
+                }
+            }
+        }
+        // Dừng ngay sau khoá ưu tiên cao nhất có dữ liệu (`updateMembers`) để không cộng dồn
+        // toàn bộ danh sách `memberIds` hiện có của nhóm vào danh sách thành viên bị tác động.
+        if !update_members.is_empty() {
+            break 'member_keys;
+        }
+    }
+
+    let is_known_group_act = matches!(
+        act.as_str(),
+        "group_event"
+            | "update_group"
+            | "join"
+            | "join_appr"
+            | "add_member"
+            | "remove_member"
+            | "leave"
+            | "update"
+            | "update_avatar"
+            | "update_settings"
+            | "add_admin"
+            | "remove_admin"
+            | "change_owner"
+            | "new_link"
+            | "block_member"
+            | "unblock_member"
+            | "destroy"
+    ) || act.contains("group")
+        || act.contains("member")
+        || act.contains("admin");
+
+    let has_group_meta = parsed_data.get("groupName").is_some()
+        || parsed_data.get("gname").is_some()
+        || parsed_data.get("desc").is_some()
+        || parsed_data.get("gdesc").is_some()
+        || parsed_data.get("avt").is_some()
+        || parsed_data.get("fullAvt").is_some()
+        || parsed_data.get("totalMember").is_some()
+        || node.get("groupName").is_some()
+        || node.get("desc").is_some()
+        || !update_members.is_empty()
+        || is_known_group_act;
+    if !has_group_meta {
+        return None;
+    }
+
+    let name = parsed_data
+        .get("groupName")
+        .or_else(|| parsed_data.get("gname"))
+        .or_else(|| parsed_data.get("name"))
+        .or_else(|| node.get("groupName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let desc = parsed_data
+        .get("desc")
+        .or_else(|| parsed_data.get("gdesc"))
+        .or_else(|| parsed_data.get("description"))
+        .or_else(|| node.get("desc"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.eq_ignore_ascii_case("null"))
+        .unwrap_or("")
+        .to_string();
+    let avatar = {
+        let raw_av = parsed_data
+            .get("fullAvt")
+            .or_else(|| parsed_data.get("avt"))
+            .or_else(|| parsed_data.get("avatar"))
+            .or_else(|| node.get("avt"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        crate::chat::clean_media_url(raw_av)
+    };
+    let total_member = parsed_data
+        .get("totalMember")
+        .or_else(|| parsed_data.get("total"))
+        .or_else(|| node.get("totalMember"))
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+        .unwrap_or(0);
+    let source_id = {
+        let a = id_str(
+            parsed_data
+                .get("sourceId")
+                .or_else(|| parsed_data.get("creatorId"))
+                .or_else(|| parsed_data.get("actorId")),
+        );
+        if !a.is_empty() {
+            a
+        } else {
+            id_str(node.get("sourceId").or_else(|| node.get("creatorId")))
+        }
+    };
+    let ts = parsed_data
+        .get("time")
+        .or_else(|| parsed_data.get("ts"))
+        .or_else(|| node.get("time"))
+        .or_else(|| node.get("ts"))
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| now_ms() as i64);
+
+    Some(ParsedGroupEvent {
+        group_id: gid,
+        act,
+        name,
+        desc,
+        avatar,
+        total_member,
+        source_id,
+        update_members,
+        ts,
+    })
+}
+
+fn dispatch_group_event(
+    core: &AppCore,
+    effective_me_uid: &str,
+    ev: &ParsedGroupEvent,
+    source: &str,
+) {
+    let prev_name = core
+        .db
+        .conversation_name(&ev.group_id)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !ev.name.is_empty() || !ev.avatar.is_empty() || ev.total_member > 0 {
+        core.db
+            .remember_group(&ev.group_id, &ev.name, &ev.avatar, ev.total_member);
+        if ev.total_member > 0 {
+            core.db.set_group_member_count(&ev.group_id, ev.total_member);
+        }
+    }
+    core.db.merge_group_ids(std::slice::from_ref(&ev.group_id));
+
+    let names_map = core.db.user_names();
+    let is_me_actor = !ev.source_id.is_empty()
+        && (ev.source_id == "0"
+            || (!effective_me_uid.is_empty() && ev.source_id == effective_me_uid));
+    let actor = if is_me_actor {
+        "bạn".to_string()
+    } else if !ev.source_id.is_empty() {
+        names_map
+            .get(&ev.source_id)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "Quản trị viên".to_string())
+    } else {
+        "Quản trị viên".to_string()
+    };
+    let actor_cap = if is_me_actor {
+        "Bạn".to_string()
+    } else {
+        actor.clone()
+    };
+    let member_list = ev
+        .update_members
+        .iter()
+        .filter_map(|(uid, dn)| {
+            if !dn.trim().is_empty() {
+                Some(dn.trim().to_string())
+            } else if !uid.is_empty() {
+                if !effective_me_uid.is_empty() && uid == effective_me_uid {
+                    Some("Bạn".to_string())
+                } else {
+                    names_map
+                        .get(uid)
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                }
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let notice_text: Option<String> = match ev.act.as_str() {
+        "remove_member" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã xóa một thành viên khỏi nhóm.")
+        } else {
+            format!("{member_list} được {actor} xóa khỏi nhóm.")
+        }),
+        "leave" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã rời khỏi nhóm.")
+        } else {
+            format!("{member_list} đã rời khỏi nhóm.")
+        }),
+        "join" | "add_member" | "join_appr" => Some(if member_list.is_empty() {
+            format!("{actor_cap} vừa thêm thành viên vào nhóm.")
+        } else if !ev.source_id.is_empty()
+            && !ev.update_members.iter().any(|(u, _)| u == &ev.source_id)
+        {
+            format!("{member_list} được {actor} thêm vào nhóm.")
+        } else {
+            format!("{member_list} đã tham gia nhóm.")
+        }),
+        "add_admin" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã bổ nhiệm phó nhóm.")
+        } else {
+            format!("{actor_cap} đã bổ nhiệm {member_list} làm phó nhóm.")
+        }),
+        "remove_admin" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã gỡ quyền phó nhóm.")
+        } else {
+            format!("{actor_cap} đã gỡ quyền phó nhóm của {member_list}.")
+        }),
+        "change_owner" => Some(if member_list.is_empty() {
+            "Nhóm đã thay đổi trưởng nhóm.".to_string()
+        } else {
+            format!("{member_list} đã trở thành trưởng nhóm mới.")
+        }),
+        "update_avatar" => Some(format!("{actor_cap} đã đổi ảnh đại diện nhóm.")),
+        "update" | "update_group" => {
+            let name_changed =
+                !ev.name.is_empty() && (prev_name.is_empty() || prev_name != ev.name);
+            if name_changed {
+                Some(format!("{actor_cap} đã đổi tên nhóm thành \"{}\".", ev.name))
+            } else if !ev.desc.is_empty() {
+                Some(format!("{actor_cap} đã cập nhật mô tả nhóm."))
+            } else if !ev.avatar.is_empty() {
+                Some(format!("{actor_cap} đã đổi ảnh đại diện nhóm."))
+            } else {
+                None
+            }
+        }
+        "new_link" => Some(format!("{actor_cap} đã cập nhật link tham gia nhóm.")),
+        "update_settings" => Some(format!("{actor_cap} đã cập nhật cài đặt nhóm.")),
+        "block_member" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã chặn một thành viên khỏi nhóm.")
+        } else {
+            format!("{member_list} đã bị {actor} chặn khỏi nhóm.")
+        }),
+        "destroy" => Some("Nhóm đã bị giải tán.".to_string()),
+        _ => None,
+    };
+
+    if let Some(txt) = notice_text {
+        let mid = format!("ge-{}-{}-{}", ev.group_id, ev.act, ev.ts);
+        let content_json = json!({
+            "act": ev.act,
+            "groupId": ev.group_id,
+            "groupName": ev.name,
+            "desc": ev.desc,
+            "avatar": ev.avatar,
+            "sourceId": ev.source_id,
+            "totalMember": ev.total_member,
+        })
+        .to_string();
+        let inserted = core.db.cache_message_with_uid(
+            &ev.group_id,
+            is_me_actor,
+            &actor_cap,
+            &ev.source_id,
+            &txt,
+            ev.ts,
+            Some(&mid),
+            Some(&mid),
+            "group.event",
+            &content_json,
+        );
+        if inserted {
+            core.db.update_conversation_last(
+                &ev.group_id,
+                "group",
+                &txt,
+                "group.event",
+                ev.ts,
+                &mid,
+                &mid,
+            );
+            core.emit(
+                "chat-event",
+                json!({
+                    "type": "message",
+                    "thread_id": ev.group_id,
+                    "from": if is_me_actor { "me" } else { "them" },
+                    "text": txt,
+                    "sender": actor_cap,
+                    "senderUid": ev.source_id,
+                    "ts": ev.ts,
+                    "msg_type": "group.event",
+                    "content": content_json,
+                    "msgId": mid,
+                    "cliMsgId": mid,
+                    "is_group": true,
+                }),
+            );
+        }
+    }
+
+    core.emit(
+        "group-changed",
+        json!({
+            "group_id": ev.group_id,
+            "name": ev.name,
+            "desc": ev.desc,
+            "avatar": ev.avatar,
+            "total": ev.total_member,
+            "act": ev.act,
+            "source": source,
+        }),
+    );
+}
+
+/// Nhận diện gói điều khiển đổi/xoá tên gợi nhớ (`alias`) từ điện thoại hoặc thiết bị khác.
+/// Trả về `(uid, alias_moi, needs_refresh)` nếu gói là sự kiện alias.
+fn extract_alias_control(content: &Value) -> Option<(String, String, bool)> {
+    let act = content
+        .get("act_type")
+        .or_else(|| content.get("act"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parsed_data = content
+        .get("data")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .or_else(|| Some(x.clone()))
+        })
+        .unwrap_or(Value::Null);
+    let has_alias_field = content.get("alias").is_some() || parsed_data.get("alias").is_some();
+    let is_alias_act = act.contains("alias") || act == "change_alias" || act == "remove_alias";
+    if !is_alias_act && !has_alias_field {
+        return None;
+    }
+    let uid = {
+        let a = id_str(
+            parsed_data
+                .get("friendId")
+                .or_else(|| parsed_data.get("userId"))
+                .or_else(|| parsed_data.get("uid"))
+                .or_else(|| parsed_data.get("id")),
+        );
+        if !a.is_empty() {
+            a
+        } else {
+            id_str(
+                content
+                    .get("friendId")
+                    .or_else(|| content.get("userId"))
+                    .or_else(|| content.get("uid")),
+            )
+        }
+    };
+    let alias = if act.contains("remove") || act.contains("delete") {
+        String::new()
+    } else {
+        parsed_data
+            .get("alias")
+            .or_else(|| content.get("alias"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let needs_refresh = uid.is_empty() || (alias.is_empty() && !act.contains("remove") && !act.contains("delete"));
+    Some((uid, alias, needs_refresh))
 }
 
 /// Id Zalo có thể là chuỗi hoặc number (`uidFrom/idTo/msgId`) → chuỗi.
@@ -1770,14 +2350,21 @@ fn id_str(v: Option<&Value>) -> String {
     }
 }
 
-/// Rút `destId` / `uidTo` từ mảng JSON của sự kiện `chat.delete` (vd. xoá tin trong Cloud từ điện thoại).
-fn delete_target_thread_from_content(content: &str) -> Option<String> {
+/// Rút `destId` / `uidTo` / `uidFrom` (bỏ qua chính mình `me_uid`) từ mảng hoặc object JSON
+/// của sự kiện `chat.delete` (vd. xoá tin từ điện thoại trên hội thoại 1-1, nhóm hoặc Cloud).
+fn delete_target_thread_from_content(content: &str, me_uid: &str) -> Option<String> {
     let root = parse_jsonish(content)?;
-    let arr = root.as_array()?;
-    for item in arr {
-        for key in ["destId", "uidTo"] {
+    let items: Vec<&Value> = if let Some(arr) = root.as_array() {
+        arr.iter().collect()
+    } else if root.is_object() {
+        vec![&root]
+    } else {
+        return None;
+    };
+    for item in items {
+        for key in ["groupId", "grid", "destId", "uidTo", "uidFrom", "ownerId"] {
             let s = id_str(item.get(key));
-            if !s.is_empty() && s != "0" {
+            if !s.is_empty() && s != "0" && (me_uid.is_empty() || s != me_uid) {
                 return Some(s);
             }
         }
@@ -1874,6 +2461,42 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Trích `(fileId, fileUrl)` từ gói control `act_type = "file_done"`.
+/// Hỗ trợ cả `data` dạng JSON object lẫn chuỗi JSON lồng nhau, và khoá `url`/`fileUrl`.
+pub(crate) fn extract_file_done_fields(content: &Value) -> Option<(String, String)> {
+    let data_owned: Value;
+    let data = match content.get("data") {
+        Some(Value::String(s)) => {
+            data_owned = parse_jsonish(s).unwrap_or(Value::Null);
+            &data_owned
+        }
+        Some(v) => v,
+        None => &Value::Null,
+    };
+    let file_id = content
+        .get("fileId")
+        .or_else(|| data.get("fileId"))
+        .map(|x| match x {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    let url = data
+        .get("url")
+        .or_else(|| data.get("fileUrl"))
+        .or_else(|| content.get("url"))
+        .or_else(|| content.get("fileUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if file_id.is_empty() || url.is_empty() {
+        return None;
+    }
+    Some((file_id, url))
 }
 
 #[cfg(test)]
@@ -2241,6 +2864,127 @@ mod tests {
     }
 
     #[test]
+    fn stale_clear_unreads_watermark_does_not_wipe_newer_unread_messages() {
+        let (core, mut rx, _dir) = core_with_events();
+        // Hội thoại khác có 2 tin chưa đọc (msgId 90002, 90003).
+        for (mid, ts, txt) in [("90002", 20_000i64, "Tin 1"), ("90003", 30_000i64, "Tin 2")] {
+            let msg = json!({
+                "cmd": 501,
+                "subCmd": 0,
+                "data": {
+                    "msgs": [{
+                        "uidFrom": "friend_other",
+                        "idTo": "me1",
+                        "dName": "Bạn khác",
+                        "msgId": mid,
+                        "cliMsgId": format!("c_{mid}"),
+                        "ts": ts,
+                        "msgType": "webchat",
+                        "content": txt
+                    }]
+                }
+            });
+            dispatch_chat(&core, "me1", &msg);
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_other").unwrap().unread,
+            2
+        );
+
+        // Server đẩy clearUnreads với mốc cũ 90001 (< 90003): KHÔNG được xoá unread và KHÔNG phát clear_unread.
+        let stale = json!({
+            "cmd": 510,
+            "subCmd": 1,
+            "data": {
+                "clearUnreads": [
+                    {"idTo": "friend_other", "lastMsgId": "90001"}
+                ]
+            }
+        });
+        dispatch_chat(&core, "me1", &stale);
+        assert!(
+            rx.try_recv().is_err(),
+            "clearUnreads mốc cũ không được phát sự kiện clear_unread"
+        );
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_other").unwrap().unread,
+            2,
+            "clearUnreads mốc cũ không được xoá badge chưa đọc"
+        );
+
+        // Khi mốc đọc thực sự đạt tới tin mới nhất (90003): PHẢI xoá unread và phát clear_unread.
+        let fresh = json!({
+            "cmd": 504,
+            "subCmd": 0,
+            "data": {
+                "clearUnreads": [
+                    {"idTo": "friend_other", "lastMsgId": "90003"}
+                ]
+            }
+        });
+        dispatch_chat(&core, "me1", &fresh);
+        let (_, ev) = rx.try_recv().expect("clear_unread khi mốc >= last_msg_id");
+        assert_eq!(ev["type"], "clear_unread");
+        assert_eq!(ev["thread_id"], "friend_other");
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_other").unwrap().unread,
+            0
+        );
+    }
+
+    #[test]
+    fn replayed_old_own_message_does_not_clear_newer_unread() {
+        let (core, mut rx, _dir) = core_with_events();
+        // Hội thoại có tin mới của đối phương ở ts = 50_000 -> unread = 1.
+        let incoming = json!({
+            "cmd": 501,
+            "subCmd": 0,
+            "data": {
+                "msgs": [{
+                    "uidFrom": "friend_replay",
+                    "idTo": "me1",
+                    "dName": "Bạn",
+                    "msgId": "91005",
+                    "cliMsgId": "c_91005",
+                    "ts": 50_000,
+                    "msgType": "webchat",
+                    "content": "Tin mới chưa đọc"
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &incoming);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_replay").unwrap().unread,
+            1
+        );
+
+        // WS cmd 510 replay lại tin cũ của chính mình ở ts = 10_000 (< 50_000).
+        let old_mine = json!({
+            "cmd": 510,
+            "subCmd": 1,
+            "data": {
+                "msgs": [{
+                    "uidFrom": "me1",
+                    "idTo": "friend_replay",
+                    "msgId": "91001",
+                    "cliMsgId": "c_91001",
+                    "ts": 10_000,
+                    "msgType": "webchat",
+                    "content": "Tin cũ của tôi"
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &old_mine);
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_replay").unwrap().unread,
+            1,
+            "replay tin cũ của mình không được xoá unread của tin đối phương mới hơn"
+        );
+    }
+
+    #[test]
     fn chat_reaction_in_message_stream_applies_reaction_instead_of_caching_bubble() {
         let (core, mut rx, _dir) = core_with_events();
         assert!(core.db.cache_message(
@@ -2502,6 +3246,7 @@ mod tests {
                 sub: 1,
                 page: 0,
                 last_id: "0".to_string(),
+                updated_at: Instant::now(),
             },
         );
         let mut nreq = 1u32;
@@ -2532,6 +3277,39 @@ mod tests {
     }
 
     #[test]
+    fn next_queue_page_paginates_past_25_pages_and_falls_back_to_msg_cursor() {
+        let mut pending = std::collections::HashMap::new();
+        pending.insert(
+            "req_30".to_string(),
+            QueueReq {
+                cmd: 511,
+                sub: 1,
+                page: 30,
+                last_id: "8000".to_string(),
+                updated_at: Instant::now(),
+            },
+        );
+        let mut nreq = 31u32;
+        // Không có lastActionId/queueStatus, chỉ có groupMsgs + more=1 -> phải fallback sang msgId cuối.
+        let resp = json!({
+            "data": {
+                "reqId": "req_30",
+                "more": 1,
+                "groupMsgs": [
+                    { "msgId": "8001" },
+                    { "msgId": "8002" }
+                ]
+            }
+        });
+        let (cmd, sub, body) = next_queue_page(&mut pending, &resp, &mut nreq)
+            .expect("cmd 511 ở trang 30 phải tiếp tục phân trang và fallback sang msgId cuối");
+        assert_eq!((cmd, sub), (511, 1));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["lastId"], "8002");
+        assert_eq!(parsed["first"], false);
+    }
+
+    #[test]
     fn register_pending_queue_tracks_ws_out_old_messages_for_pagination() {
         let mut pending = std::collections::HashMap::new();
         let body = json!({
@@ -2541,8 +3319,22 @@ mod tests {
             "preIds": []
         })
         .to_string();
-        register_pending_queue(&mut pending, 510, 1, &body);
+        assert!(register_pending_queue(&mut pending, 510, 1, &body));
         assert!(pending.contains_key("old_510_12345"));
+
+        // Lệnh first=true trùng trên cùng (510, 1) khi đang phân trang phải bị bỏ qua để không đè cursor.
+        let dup_body = json!({
+            "first": true,
+            "reqId": "old_510_99999",
+            "lastId": "1",
+            "preIds": []
+        })
+        .to_string();
+        assert!(
+            !register_pending_queue(&mut pending, 510, 1, &dup_body),
+            "không được ghi đè queue 510 đang phân trang dở"
+        );
+        assert!(!pending.contains_key("old_510_99999"));
 
         let mut nreq = 0u32;
         let resp = json!({
@@ -2882,5 +3674,202 @@ mod tests {
             .find(|c| c.id == "oa_longchau_1")
             .expect("OA conversation row");
         assert_eq!(conv.conv_type, "oa");
+    }
+
+    #[test]
+    fn chat_delete_emits_exact_touched_thread_and_handles_object_payload() {
+        let (core, mut rx, _dir) = core_with_events();
+        core.db.cache_message(
+            "peer_42",
+            "them",
+            "Bạn A",
+            "Tin cần xoá",
+            10_000,
+            Some("del_m1"),
+            Some("del_c1"),
+            "webchat",
+            "",
+        );
+        // Payload object đơn với uidTo == me1 (lỗi cũ không parse object và không bỏ qua me1).
+        let del_ev = json!({
+            "cmd": 501,
+            "subCmd": 0,
+            "data": {
+                "msgs": [{
+                    "uidFrom": "0",
+                    "idTo": "me1",
+                    "msgType": "chat.delete",
+                    "content": r#"{"globalDelMsgId":"del_m1","uidTo":"me1"}"#,
+                    "ts": 11_000
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &del_ev);
+        let (ev, payload) = rx.try_recv().expect("chat.delete phải emit delete cho đúng peer_42");
+        assert_eq!(ev, "chat-event");
+        assert_eq!(payload["type"], "delete");
+        assert_eq!(payload["thread_id"], "peer_42");
+        assert_eq!(
+            delete_target_thread_from_content(r#"{"uidTo":"me1","uidFrom":"peer_99"}"#, "me1"),
+            Some("peer_99".to_string())
+        );
+    }
+
+    #[test]
+    fn alias_control_event_updates_cache_and_emits_realtime_event() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "data": {
+                "controls": [{
+                    "content": {
+                        "act_type": "update_alias",
+                        "data": r#"{"friendId":"777888","alias":"Anh Nam Dev"}"#
+                    }
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev, payload) = rx.try_recv().expect("update_alias phải emit alias-changed");
+        assert_eq!(ev, "alias-changed");
+        assert_eq!(payload["uid"], "777888");
+        assert_eq!(payload["alias"], "Anh Nam Dev");
+        assert_eq!(
+            core.cached_aliases_for_session().get("777888").map(String::as_str),
+            Some("Anh Nam Dev")
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "update_alias không được phát đôi sự kiện alias-changed"
+        );
+    }
+
+    #[test]
+    fn group_event_cmd_603_emits_realtime_group_changed_with_name_and_desc() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "cmd": 603,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"act":"update","groupId":"888999000111","groupName":"Test Đổi Tên","desc":"Nhóm trao đổi","totalMember":3,"sourceId":"me1","time":1700000100000}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev1, p1) = rx.try_recv().expect("cmd 603 update phải emit chat-event");
+        assert_eq!(ev1, "chat-event");
+        assert_eq!(p1["msg_type"], "group.event");
+        assert!(p1["text"].as_str().unwrap_or("").contains("Test Đổi Tên"));
+        let (ev2, p2) = rx.try_recv().expect("cmd 603 phải emit group-changed");
+        assert_eq!(ev2, "group-changed");
+        assert_eq!(p2["group_id"], "888999000111");
+        assert_eq!(p2["name"], "Test Đổi Tên");
+        assert_eq!(p2["desc"], "Nhóm trao đổi");
+        assert_eq!(p2["total"], 3);
+    }
+
+    #[test]
+    fn group_event_remove_member_emits_notice_and_updates_total() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "cmd": 603,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"act":"remove_member","groupId":"888999000111","sourceId":"me1","totalMember":2,"time":1700000200000,"updateMembers":[{"id":"u99","dName":"Anh Tú Atus"}]}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev1, p1) = rx.try_recv().expect("remove_member phải emit notice group.event");
+        assert_eq!(ev1, "chat-event");
+        assert_eq!(p1["msg_type"], "group.event");
+        assert_eq!(p1["text"], "Anh Tú Atus được bạn xóa khỏi nhóm.");
+        let (ev2, p2) = rx.try_recv().expect("remove_member phải emit group-changed");
+        assert_eq!(ev2, "group-changed");
+        assert_eq!(p2["total"], 2);
+    }
+
+    #[test]
+    fn group_event_cmd_601_and_string_control_emit_remove_member_notice() {
+        let (core, mut rx, _dir) = core_with_events();
+        core.db.remember_user("u99", "Anh Tú Atus");
+        let pkt = json!({
+            "cmd": 601,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"act":"remove_member","groupId":"888999000222","sourceId":"me1","totalMember":2,"time":1700000300000,"updateMembers":["u99"]}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev1, p1) = rx.try_recv().expect("cmd 601 remove_member phải emit chat-event");
+        assert_eq!(ev1, "chat-event");
+        assert_eq!(p1["text"], "Anh Tú Atus được bạn xóa khỏi nhóm.");
+        let (ev2, p2) = rx.try_recv().expect("cmd 601 remove_member phải emit group-changed");
+        assert_eq!(ev2, "group-changed");
+        assert_eq!(p2["group_id"], "888999000222");
+        assert_eq!(p2["total"], 2);
+        // `conv_type` trong SQLite phải luôn giữ `"group"` (không bị ghi đè thành tên nhóm hay `"unknown"`).
+        assert_eq!(
+            core.db.conversation_type("888999000222").as_deref(),
+            Some("group")
+        );
+    }
+
+    #[test]
+    fn group_event_update_members_does_not_merge_member_ids_and_desc_only_is_not_rename() {
+        let (core, mut rx, _dir) = core_with_events();
+        core.db
+            .remember_group("999000111", "Nhóm Gốc", "", 5);
+        // Gói sự kiện có cả `updateMembers` (1 người) lẫn `memberIds` (cả nhóm):
+        // chỉ lấy đúng `updateMembers`, đồng thời hạ chính xác `member_count` xuống 4.
+        let pkt_rm = json!({
+            "cmd": 603,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"act":"remove_member","groupId":"999000111","groupName":"Nhóm Gốc","sourceId":"me1","totalMember":4,"time":1700000400000,"updateMembers":[{"id":"u2","dName":"An"}],"memberIds":["u1","u2","u3","u4","u5"]}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt_rm);
+        let (ev1, p1) = rx.try_recv().expect("remove_member chat-event");
+        assert_eq!(ev1, "chat-event");
+        assert_eq!(p1["text"], "An được bạn xóa khỏi nhóm.");
+        let _ = rx.try_recv(); // group-changed
+        assert_eq!(core.db.conversation_type("999000111").as_deref(), Some("group"));
+
+        // Gói cập nhật chỉ thay đổi `desc` (nhưng Zalo vẫn kèm `groupName` cũ):
+        // phải báo cập nhật mô tả chứ không báo nhầm đổi tên nhóm.
+        let pkt_desc = json!({
+            "cmd": 603,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"act":"update","groupId":"999000111","groupName":"Nhóm Gốc","desc":"Mô tả mới","sourceId":"me1","totalMember":4,"time":1700000500000}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt_desc);
+        let (ev_d, p_d) = rx.try_recv().expect("desc update chat-event");
+        assert_eq!(ev_d, "chat-event");
+        assert_eq!(p_d["text"], "Bạn đã cập nhật mô tả nhóm.");
+    }
+
+    #[test]
+    fn extract_file_done_handles_object_and_stringified_data() {
+        let obj = json!({
+            "act_type": "file_done",
+            "fileId": 123456,
+            "data": {"url": "https://f48-zpg-r.zdn.vn/a.pdf"}
+        });
+        assert_eq!(
+            extract_file_done_fields(&obj),
+            Some(("123456".into(), "https://f48-zpg-r.zdn.vn/a.pdf".into()))
+        );
+
+        let str_data = json!({
+            "act_type": "file_done",
+            "data": r#"{"fileId":"fid_99","fileUrl":"https://f48-zpg-r.zdn.vn/b.zip"}"#
+        });
+        assert_eq!(
+            extract_file_done_fields(&str_data),
+            Some(("fid_99".into(), "https://f48-zpg-r.zdn.vn/b.zip".into()))
+        );
+
+        let missing = json!({"act_type": "file_done", "fileId": "x", "data": {}});
+        assert_eq!(extract_file_done_fields(&missing), None);
     }
 }

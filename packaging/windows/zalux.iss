@@ -19,7 +19,6 @@ DefaultDirName={autopf}\Zalux
 DefaultGroupName=Zalux
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist

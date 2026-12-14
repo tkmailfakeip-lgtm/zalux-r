@@ -474,9 +474,25 @@ pub fn resolve_person_identity(
         take_name(&mut name, &store.me.name);
         take_av(&mut avatar, &store.me.avatar);
     }
-    if let Some(ex) = extra.get(key) {
-        take_name(&mut name, &ex.name);
-        take_av(&mut avatar, &ex.avatar);
+    // Ưu tiên tên gợi nhớ (alias) đã hợp nhất trên `store.threads` / `store.friends`
+    // trước các nguồn tên gốc (`extra`, `cached_user_mini`, `group_info.members`).
+    if name.is_empty() || avatar.is_empty() {
+        if let Some(t) = store.threads.iter().find(|t| t.id == key && !t.group) {
+            take_name(&mut name, &t.name);
+            take_av(&mut avatar, &t.avatar);
+        }
+    }
+    if name.is_empty() || avatar.is_empty() {
+        if let Some(f) = store.friends.iter().find(|f| f.uid == key) {
+            take_name(&mut name, &f.name);
+            take_av(&mut avatar, &f.avatar);
+        }
+    }
+    if name.is_empty() || avatar.is_empty() {
+        if let Some(ex) = extra.get(key) {
+            take_name(&mut name, &ex.name);
+            take_av(&mut avatar, &ex.avatar);
+        }
     }
     if name.is_empty() || avatar.is_empty() {
         if let Some(c) = api::cached_user_mini(key) {
@@ -493,18 +509,6 @@ pub fn resolve_person_identity(
         {
             take_name(&mut name, &gm.name);
             take_av(&mut avatar, &gm.avatar);
-        }
-    }
-    if name.is_empty() || avatar.is_empty() {
-        if let Some(t) = store.threads.iter().find(|t| t.id == key && !t.group) {
-            take_name(&mut name, &t.name);
-            take_av(&mut avatar, &t.avatar);
-        }
-    }
-    if name.is_empty() || avatar.is_empty() {
-        if let Some(f) = store.friends.iter().find(|f| f.uid == key) {
-            take_name(&mut name, &f.name);
-            take_av(&mut avatar, &f.avatar);
         }
     }
     if name.is_empty() {
@@ -601,8 +605,43 @@ pub fn request_image_for_store(
     if let Some(hit) = media_cache::get_cached(src, width_hint, rot) {
         return Some(hit);
     }
+    if media_cache::is_in_fail_backoff(src, width_hint, rot, false) {
+        return None;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_image(src.to_string(), width_hint, rot, move |key| {
+        let _ = tx.send(key);
+    }) {
+        return Some(hit);
+    }
+    let store_c = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(key) = rx.await {
+            schedule_media_notify(&store_c, key, cx);
+        }
+    })
+    .detach();
+    None
+}
+
+pub fn request_avatar_image_for_store(
+    store: &Entity<AppStore>,
+    src: &str,
+    width_hint: u32,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    if let Some(hit) = media_cache::get_cached_avatar(src, width_hint) {
+        return Some(hit);
+    }
+    if media_cache::is_in_fail_backoff(src, width_hint, 0, true) {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    if let Some(hit) = media_cache::request_avatar_image(src.to_string(), width_hint, move |key| {
         let _ = tx.send(key);
     }) {
         return Some(hit);
@@ -629,6 +668,9 @@ pub fn request_emoji_for_store(
     }
     if let Some(hit) = media_cache::get_cached_emoji_cell(pos) {
         return Some(hit);
+    }
+    if media_cache::is_emoji_in_fail_backoff(pos) {
+        return None;
     }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_emoji_cell(pos.to_string(), move |key| {
@@ -844,10 +886,11 @@ pub fn render_avatar(
 ) -> AnyElement {
     let clean_url = url.trim();
     let usable_url = !clean_url.is_empty() && !clean_url.ends_with("/default");
-    // Thống nhất 1 bucket duy nhất (128px @2x cho mọi avatar 24..64px) -> 100% cache hit giữa
-    // Rail, Sidebar, Header, Bong bóng, Danh bạ & Group Stack, triệt tiêu nhấp nháy (flicker).
+    // Dùng bucket `128px` cho avatar nhỏ (< 64px: Rail, Sidebar, Header, Bong bóng)
+    // và bucket `256px` cho avatar lớn (>= 64px: thẻ hồ sơ 84px @2x = 168px) để ảnh luôn sắc nét (#38).
+    let bucket = if size_px >= 64.0 { 256 } else { 128 };
     let loaded = if usable_url {
-        request_image_for_store(store, clean_url, 128, 0, cx)
+        request_avatar_image_for_store(store, clean_url, bucket, cx)
     } else {
         None
     };
@@ -1940,9 +1983,13 @@ pub fn toast_banner(text: &str, error: bool, pal: Palette) -> AnyElement {
                 .border_color(border)
                 .shadow_lg()
                 .max_w(px(460.0))
+                .overflow_hidden()
                 .child(div().size(px(8.0)).rounded_full().bg(indicator).flex_shrink_0())
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)

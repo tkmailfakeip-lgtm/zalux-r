@@ -355,7 +355,7 @@ pub fn list_video_devices() -> Vec<VideoDeviceInfo> {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("ffmpeg")
+        if let Ok(out) = Command::new(zalo_media::video::ffmpeg_executable())
             .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

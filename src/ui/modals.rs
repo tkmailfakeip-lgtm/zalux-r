@@ -17,15 +17,15 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, FontWeight, MouseButton, SharedString, Subscription,
-    Window, div, px, relative,
+    AnyElement, App, AsyncApp, Context, Entity, FontWeight, ListAlignment, ListState, MouseButton,
+    SharedString, Subscription, Window, div, list, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::api;
 use crate::app::{
-    AppStore, MsgPreviewModalState, ReminderDetailState, chat_actions, media_actions,
-    social_actions, spawn_bg,
+    AppStore, ForwardMediaTarget, MsgPreviewModalState, ReminderDetailState, chat_actions,
+    media_actions, social_actions, spawn_bg,
 };
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
@@ -104,8 +104,23 @@ pub struct GlobalModalsView {
     // ForwardDialog
     forward_search_input: Entity<InputState>,
     forward_note_input: Entity<InputState>,
+    forward_search_query: String,
+    forward_scope: usize,
     forward_picked: Vec<String>,
     forward_last_key: String,
+    forward_list_state: ListState,
+    forward_list_key: (usize, usize, String),
+    last_lang: Lang,
+    // CreateReminderModal & CreateTodoModal
+    rem_create_input: Entity<InputState>,
+    rem_create_delay_mins: i64,
+    rem_create_was_open: bool,
+    todo_create_input: Entity<InputState>,
+    todo_create_was_open: bool,
+    // AddToGroupModal
+    atg_search_input: Entity<InputState>,
+    atg_search_query: String,
+    atg_last_uid: String,
     // CreatePollModal
     poll_question_input: Entity<InputState>,
     poll_option_inputs: Vec<Entity<InputState>>,
@@ -172,7 +187,7 @@ impl GlobalModalsView {
         let opt2 = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("{} 2", t(lang, "Phương án", "Option")))
         });
-        let poll_option_subs = vec![
+        let mut poll_option_subs = vec![
             cx.subscribe_in(&opt1, window, |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -184,6 +199,24 @@ impl GlobalModalsView {
                 }
             }),
         ];
+        {
+            let mut prev1 = false;
+            poll_option_subs.push(cx.observe(&opt1, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev1 {
+                    prev1 = non_empty;
+                    cx.notify();
+                }
+            }));
+            let mut prev2 = false;
+            poll_option_subs.push(cx.observe(&opt2, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev2 {
+                    prev2 = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
         let poll_add_opt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(
                 lang,
@@ -207,16 +240,40 @@ impl GlobalModalsView {
                 "Enter label name…",
             ))
         });
+        let rem_create_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, "Nhập nội dung nhắc hẹn…", "Enter reminder content…"))
+        });
+        let todo_create_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, "Nhập nội dung công việc…", "Enter task description…"))
+        });
+        let atg_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, "Tìm nhóm…", "Search groups…"))
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
             let s = store.read(cx);
-            if s.forward_for.is_none() && s.forward_batch.is_none() {
+            if s.forward_for.is_none() && s.forward_batch.is_none() && s.forward_media.is_none() {
                 this.forward_picked.clear();
                 this.forward_last_key.clear();
+                this.forward_search_query.clear();
+                this.forward_scope = 0;
+                this.forward_list_key = (0, 0, String::new());
             }
             if !s.poll_modal_open {
                 this.poll_was_open = false;
+            }
+            if !s.reminder_modal_open {
+                this.rem_create_was_open = false;
+            }
+            if !s.todo_modal_open {
+                this.todo_create_was_open = false;
+            }
+            if s.add_to_group_for.is_none() {
+                this.atg_last_uid.clear();
+                this.atg_search_query.clear();
             }
             if s.poll_detail_modal.is_none() {
                 this.pd_poll_id = 0;
@@ -243,20 +300,27 @@ impl GlobalModalsView {
             cx.notify();
         }));
 
-        // Forward search sync
+        // Forward search sync (lưu cục bộ trên view — không bắn `AppStore::notify()` toàn app mỗi phím gõ)
         subs.push(cx.subscribe_in(
             &forward_search_input,
             window,
             |this, state, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let q = state.read(cx).value().to_string();
-                    this.store.update(cx, |s, cx| {
-                        s.forward_search = q;
+                    if this.forward_search_query != q {
+                        this.forward_search_query = q;
                         cx.notify();
-                    });
+                    }
                 }
             },
         ));
+        subs.push(cx.observe(&forward_search_input, |this, state, cx| {
+            let q = state.read(cx).value().to_string();
+            if this.forward_search_query != q {
+                this.forward_search_query = q;
+                cx.notify();
+            }
+        }));
 
         // Forward note Enter -> submit
         subs.push(cx.subscribe_in(
@@ -269,7 +333,7 @@ impl GlobalModalsView {
             },
         ));
 
-        // Poll question change -> re-evaluate submit enabled state
+        // Poll question change -> re-evaluate submit enabled state (kể cả khi đang IME preedit)
         subs.push(cx.subscribe_in(
             &poll_question_input,
             window,
@@ -279,6 +343,16 @@ impl GlobalModalsView {
                 }
             },
         ));
+        {
+            let mut prev_non_empty = false;
+            subs.push(cx.observe(&poll_question_input, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev_non_empty {
+                    prev_non_empty = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
 
         // Poll detail add-option Enter -> submit
         subs.push(cx.subscribe_in(
@@ -341,13 +415,84 @@ impl GlobalModalsView {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &rem_create_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_create_reminder(window, cx),
+                _ => {}
+            },
+        ));
+        {
+            let mut prev_non_empty = false;
+            subs.push(cx.observe(&rem_create_input, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev_non_empty {
+                    prev_non_empty = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
+        subs.push(cx.subscribe_in(
+            &todo_create_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_create_todo(window, cx),
+                _ => {}
+            },
+        ));
+        {
+            let mut prev_non_empty = false;
+            subs.push(cx.observe(&todo_create_input, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev_non_empty {
+                    prev_non_empty = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
+        subs.push(cx.subscribe_in(
+            &atg_search_input,
+            window,
+            |this, state, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let q = state.read(cx).value().to_string();
+                    if this.atg_search_query != q {
+                        this.atg_search_query = q;
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subs.push(cx.observe(&atg_search_input, |this, state, cx| {
+            let q = state.read(cx).value().to_string();
+            if this.atg_search_query != q {
+                this.atg_search_query = q;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
             forward_search_input,
             forward_note_input,
+            forward_search_query: String::new(),
+            forward_scope: 0,
             forward_picked: Vec::new(),
             forward_last_key: String::new(),
+            forward_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            forward_list_key: (0, 0, String::new()),
+            last_lang: lang,
+            rem_create_input,
+            rem_create_delay_mins: 60,
+            rem_create_was_open: false,
+            todo_create_input,
+            todo_create_was_open: false,
+            atg_search_input,
+            atg_search_query: String::new(),
+            atg_last_uid: String::new(),
             poll_question_input,
             poll_option_inputs: vec![opt1, opt2],
             poll_option_subs,
@@ -394,21 +539,63 @@ impl GlobalModalsView {
     }
 
     fn submit_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let indices = self.current_forward_indices(cx);
-        if indices.is_empty() || self.forward_picked.is_empty() {
+        if self.forward_picked.is_empty() {
             return;
         }
         let targets = self.forward_picked.clone();
         let note = self.forward_note_input.read(cx).value().to_string();
-        if indices.len() == 1 {
-            chat_actions::forward_many_now(self.store.clone(), indices[0], targets, note, cx);
+        let forward_media = self.store.read(cx).forward_media.clone();
+        if let Some(media) = forward_media {
+            chat_actions::forward_media_now(self.store.clone(), media, targets, note, cx);
         } else {
-            chat_actions::forward_batch_now(self.store.clone(), indices, targets, note, cx);
+            let indices = self.current_forward_indices(cx);
+            if indices.is_empty() {
+                return;
+            }
+            if indices.len() == 1 {
+                chat_actions::forward_many_now(self.store.clone(), indices[0], targets, note, cx);
+            } else {
+                chat_actions::forward_batch_now(self.store.clone(), indices, targets, note, cx);
+            }
         }
         self.forward_picked.clear();
+        self.forward_search_query.clear();
+        self.forward_scope = 0;
         self.forward_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.forward_note_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
+    fn submit_create_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.rem_create_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let delay = self.rem_create_delay_mins.max(1);
+        self.store.update(cx, |s, cx| {
+            s.reminder_title = title;
+            s.reminder_delay_mins = delay;
+            s.reminder_modal_open = false;
+            cx.notify();
+        });
+        social_actions::reminder_now(self.store.clone(), cx);
+        self.rem_create_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
+    fn submit_create_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.todo_create_input.read(cx).value().trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        let tid = self.store.read(cx).active.clone();
+        self.store.update(cx, |s, cx| {
+            s.todo_modal_open = false;
+            cx.notify();
+        });
+        social_actions::todo_create_now(self.store.clone(), content, tid, cx);
+        self.todo_create_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
@@ -531,37 +718,98 @@ impl GlobalModalsView {
     fn render_forward_dialog(
         &mut self,
         indices: Vec<usize>,
+        forward_media: Option<ForwardMediaTarget>,
         lang: Lang,
         pal: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let key = format!("{indices:?}");
+        let key = if let Some(ref m) = forward_media {
+            format!("media:{}:{}:{}:{}", m.thread_id, m.msg_id, m.cli_id, m.url)
+        } else {
+            format!("{indices:?}")
+        };
         if self.forward_last_key != key {
             self.forward_last_key = key;
             self.forward_picked.clear();
-            self.forward_search_input
-                .update(cx, |inp, cx| inp.set_value("", window, cx));
-            self.forward_note_input
-                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.forward_search_query.clear();
+            self.forward_scope = 0;
+            self.forward_list_key = (0, 0, String::new());
+            let search_in = self.forward_search_input.clone();
+            let note_in = self.forward_note_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                search_in.update(cx, |inp, cx| inp.set_value("", window, cx));
+                note_in.update(cx, |inp, cx| inp.set_value("", window, cx));
+            });
         }
 
-        let (first_msg, targets) = {
+        let q = self.forward_search_query.trim().to_lowercase();
+        let fwd_scope = self.forward_scope;
+        let (snippet, targets, picked_threads, zalo_names) = {
             let s = self.store.read(cx);
-            let tid = s.active.as_deref()?;
-            let first = s.messages.get(indices[0])?.clone();
-            let q = s.forward_search.trim().to_lowercase();
+            let exclude_tid = if let Some(ref m) = forward_media {
+                m.thread_id.as_str()
+            } else {
+                s.active.as_deref().unwrap_or("")
+            };
+            let snippet = if let Some(ref m) = forward_media {
+                if !m.title.trim().is_empty() {
+                    m.title.chars().take(120).collect::<String>()
+                } else {
+                    m.url.chars().take(120).collect::<String>()
+                }
+            } else {
+                let first = s.messages.get(*indices.first()?)?.clone();
+                if indices.len() > 1 {
+                    if lang.is_en() {
+                        format!("{} selected messages", indices.len())
+                    } else {
+                        format!("{} tin nhắn đã chọn", indices.len())
+                    }
+                } else if first.text.trim().is_empty() {
+                    api::preview_text(&first)
+                } else {
+                    first.text.chars().take(120).collect()
+                }
+            };
+            let zalo_names: HashMap<String, String> = s
+                .friends
+                .iter()
+                .filter(|f| !f.zalo_name.trim().is_empty() && f.zalo_name.trim() != f.name.trim())
+                .map(|f| (f.uid.clone(), f.zalo_name.clone()))
+                .collect();
+            let q_fold = crate::ui::sidebar::fold_vi_search(&q);
             let targets: Vec<api::Thread> = s
                 .threads
                 .iter()
-                .filter(|t| t.id != tid && !t.oa)
-                .filter(|t| crate::ui::sidebar::thread_matches_search_query(t, &q, false))
+                .filter(|t| t.id != exclude_tid && !t.oa)
+                .filter(|t| match fwd_scope {
+                    1 => !t.group,
+                    2 => t.group,
+                    _ => true,
+                })
+                .filter(|t| {
+                    if crate::ui::sidebar::thread_matches_search_query(t, &q, false) {
+                        return true;
+                    }
+                    if !q_fold.is_empty() {
+                        if let Some(zn) = zalo_names.get(&t.id) {
+                            return crate::ui::sidebar::fold_vi_search(zn).contains(&q_fold);
+                        }
+                    }
+                    false
+                })
                 .cloned()
                 .collect();
-            (first, targets)
+            let picked_threads: Vec<api::Thread> = self
+                .forward_picked
+                .iter()
+                .filter_map(|pid| s.threads.iter().find(|t| &t.id == pid).cloned())
+                .collect();
+            (snippet, targets, picked_threads, zalo_names)
         };
 
-        let is_multi = indices.len() > 1;
+        let is_multi = forward_media.is_none() && indices.len() > 1;
         let title = if is_multi {
             if lang.is_en() {
                 format!("Share {} messages", indices.len())
@@ -571,123 +819,140 @@ impl GlobalModalsView {
         } else {
             t(lang, "Chia sẻ tin nhắn", "Share message").to_string()
         };
-        let snippet = if is_multi {
-            if lang.is_en() {
-                format!("{} selected messages", indices.len())
-            } else {
-                format!("{} tin nhắn đã chọn", indices.len())
-            }
-        } else if first_msg.text.trim().is_empty() {
-            api::preview_text(&first_msg)
-        } else {
-            first_msg.text.chars().take(120).collect()
-        };
 
         let selected_count = self.forward_picked.len();
         let st_close1 = self.store.clone();
         let st_close2 = self.store.clone();
 
-        let mut list = div()
-            .id("fwd-list-scroll")
-            .h(px(250.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-
-        if targets.is_empty() {
-            list = list.child(
-                div()
-                    .py(px(28.0))
-                    .text_center()
-                    .text_size(px(12.5))
-                    .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Không có hội thoại phù hợp",
-                        "No matching conversations",
-                    )),
-            );
-        } else {
-            for (i, th) in targets.iter().enumerate() {
-                let is_picked = self.forward_picked.iter().any(|x| x == &th.id);
-                let target_id = th.id.clone();
-                let view_pick = cx.entity().clone();
-                let subtitle = if th.cloud {
-                    Some(t(lang, "Cloud của tôi", "My Cloud"))
-                } else if th.group {
-                    Some(t(lang, "Nhóm", "Group"))
-                } else {
-                    None
-                };
-
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("fwd-row-{i}")))
-                        .w_full()
-                        .px(px(9.0))
-                        .py(px(7.0))
-                        .rounded(px(9.0))
-                        .bg(if is_picked {
-                            pal.accent_soft
-                        } else {
-                            pal.surface2
-                        })
-                        .border_1()
-                        .border_color(if is_picked { pal.accent } else { pal.border })
-                        .flex()
-                        .items_center()
-                        .gap(px(9.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pal.surface3))
-                        .on_click(move |_, _, cx| {
-                            view_pick.update(cx, |this, cx| {
-                                if let Some(pos) =
-                                    this.forward_picked.iter().position(|x| x == &target_id)
-                                {
-                                    this.forward_picked.remove(pos);
-                                } else {
-                                    this.forward_picked.push(target_id.clone());
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .child(render_check_box(is_picked, pal))
-                        .child(render_avatar(
-                            &self.store,
-                            &th.avatar,
-                            &th.name,
-                            34.0,
-                            false,
-                            pal,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.text)
-                                        .truncate()
-                                        .child(th.name.clone()),
-                                )
-                                .when_some(subtitle, |el, sub| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(pal.muted)
-                                            .child(sub),
-                                    )
-                                }),
-                        ),
-                );
-            }
+        let next_list_key = (targets.len(), fwd_scope, q.clone());
+        if self.forward_list_key != next_list_key {
+            self.forward_list_state.reset(targets.len());
+            self.forward_list_key = next_list_key;
         }
+
+        let list_el: AnyElement = if targets.is_empty() {
+            div()
+                .h(px(260.0))
+                .py(px(28.0))
+                .text_center()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .child(t(
+                    lang,
+                    "Không có hội thoại phù hợp",
+                    "No matching conversations",
+                ))
+                .into_any_element()
+        } else {
+            let targets_arc = std::sync::Arc::new(targets);
+            let picked_set: std::sync::Arc<HashSet<String>> =
+                std::sync::Arc::new(self.forward_picked.iter().cloned().collect());
+            let zalo_names_arc = std::sync::Arc::new(zalo_names);
+            let store_l = self.store.clone();
+            let view_l = cx.entity().clone();
+            let list_state = self.forward_list_state.clone();
+            div()
+                .id("fwd-list-scroll")
+                .h(px(260.0))
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    list(list_state, move |i, _, cx| {
+                        let Some(th) = targets_arc.get(i) else {
+                            return div().into_any_element();
+                        };
+                        let is_picked = picked_set.contains(&th.id);
+                        let target_id = th.id.clone();
+                        let view_pick = view_l.clone();
+                        let subtitle = if th.cloud {
+                            Some(t(lang, "Cloud của tôi", "My Cloud").to_string())
+                        } else if th.group {
+                            Some(t(lang, "Nhóm", "Group").to_string())
+                        } else {
+                            zalo_names_arc.get(&th.id).cloned()
+                        };
+
+                        div()
+                            .w_full()
+                            .pb(px(4.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("fwd-row-{i}")))
+                                    .w_full()
+                                    .px(px(9.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(if is_picked {
+                                        pal.accent_soft
+                                    } else {
+                                        pal.surface2
+                                    })
+                                    .border_1()
+                                    .border_color(if is_picked {
+                                        pal.accent
+                                    } else {
+                                        pal.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_click(move |_, _, cx| {
+                                        view_pick.update(cx, |this, cx| {
+                                            if let Some(pos) = this
+                                                .forward_picked
+                                                .iter()
+                                                .position(|x| x == &target_id)
+                                            {
+                                                this.forward_picked.remove(pos);
+                                            } else {
+                                                this.forward_picked.push(target_id.clone());
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(render_check_box(is_picked, pal))
+                                    .child(render_avatar(
+                                        &store_l,
+                                        &th.avatar,
+                                        &th.name,
+                                        34.0,
+                                        false,
+                                        pal,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.text)
+                                                    .truncate()
+                                                    .child(th.name.clone()),
+                                            )
+                                            .when_some(subtitle, |el, sub| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(pal.muted)
+                                                        .truncate()
+                                                        .child(sub),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .into_any_element()
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        };
 
         let view_clr = cx.entity().clone();
         let view_send = cx.entity().clone();
@@ -697,8 +962,167 @@ impl GlobalModalsView {
             t(lang, "Chia sẻ", "Share").to_string()
         };
 
+        let mut scope_pills = div().flex().items_center().gap(px(5.0));
+        for (idx_sc, vi_sc, en_sc) in [
+            (0usize, "Tất cả", "All"),
+            (1, "Cá nhân", "Direct"),
+            (2, "Nhóm", "Groups"),
+        ] {
+            let on = fwd_scope == idx_sc;
+            let view_sc = cx.entity().clone();
+            scope_pills = scope_pills.child(
+                div()
+                    .id(SharedString::from(format!("fwd-scope-{idx_sc}")))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(if on { pal.accent_soft } else { pal.surface2 })
+                    .border_1()
+                    .border_color(if on { pal.accent } else { pal.border })
+                    .text_size(px(11.5))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { pal.accent_fg } else { pal.text2 })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        view_sc.update(cx, |this, cx| {
+                            this.forward_scope = idx_sc;
+                            cx.notify();
+                        });
+                    })
+                    .child(t(lang, vi_sc, en_sc)),
+            );
+        }
+
+        let mut picked_col = div()
+            .id("fwd-picked-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if picked_threads.is_empty() {
+            picked_col = picked_col.child(
+                div()
+                    .py(px(28.0))
+                    .px(px(8.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Chọn hội thoại ở danh sách bên trái",
+                        "Select recipients on the left",
+                    )),
+            );
+        } else {
+            for th in &picked_threads {
+                let rm_id = th.id.clone();
+                let view_rm = cx.entity().clone();
+                let av_sm = render_avatar(&self.store, &th.avatar, &th.name, 24.0, false, pal, cx);
+                picked_col = picked_col.child(
+                    div()
+                        .id(SharedString::from(format!("fwd-sel-{}", th.id)))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(av_sm)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(th.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("fwd-sel-rm-{}", th.id)))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    let id_rm = rm_id.clone();
+                                    view_rm.update(cx, |this, cx| {
+                                        this.forward_picked.retain(|x| x != &id_rm);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Close, 11.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+
+        let view_clr_hdr = cx.entity().clone();
+        let right_panel = div()
+            .w(px(220.0))
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(format!(
+                                "{} ({selected_count})",
+                                t(lang, "Đã chọn", "Selected")
+                            )),
+                    )
+                    .when(selected_count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("fwd-right-clear")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    view_clr_hdr.update(cx, |this, cx| {
+                                        this.forward_picked.clear();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(lang, "Xoá hết", "Clear")),
+                        )
+                    }),
+            )
+            .child(picked_col);
+
         let card = div()
-            .w(px(460.0))
+            .w(px(660.0))
+            .max_w(px(680.0))
             .rounded(px(14.0))
             .bg(pal.glass)
             .border_1()
@@ -711,6 +1135,7 @@ impl GlobalModalsView {
                 st_close1.update(cx, |s, cx| {
                     s.forward_for = None;
                     s.forward_batch = None;
+                    s.forward_media = None;
                     s.forward_search.clear();
                     cx.notify();
                 });
@@ -733,8 +1158,24 @@ impl GlobalModalsView {
                             .text_color(pal.muted)
                             .child(snippet),
                     )
-                    .child(Input::new(&self.forward_search_input).cleanable(true))
-                    .child(list)
+                    .child(
+                        div()
+                            .h(px(330.0))
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(Input::new(&self.forward_search_input).cleanable(true))
+                                    .child(scope_pills)
+                                    .child(list_el),
+                            )
+                            .child(right_panel),
+                    )
                     .child(Input::new(&self.forward_note_input))
                     .child(
                         div()
@@ -819,6 +1260,7 @@ impl GlobalModalsView {
                 st_close2.update(cx, |s, cx| {
                     s.forward_for = None;
                     s.forward_batch = None;
+                    s.forward_media = None;
                     s.forward_search.clear();
                     cx.notify();
                 });
@@ -909,8 +1351,17 @@ impl GlobalModalsView {
                                         cx.notify();
                                     }
                                 });
+                            let mut prev_non_empty = false;
+                            let obs = cx.observe(&ent, move |_, inp, cx| {
+                                let non_empty = !inp.read(cx).value().trim().is_empty();
+                                if non_empty != prev_non_empty {
+                                    prev_non_empty = non_empty;
+                                    cx.notify();
+                                }
+                            });
                             this.poll_option_inputs.push(ent);
                             this.poll_option_subs.push(sub);
+                            this.poll_option_subs.push(obs);
                             cx.notify();
                         }
                     });
@@ -2325,22 +2776,41 @@ impl GlobalModalsView {
     // 6. AddToGroupModal
     // -----------------------------------------------------------------------
     fn render_add_to_group_modal(
-        &self,
+        &mut self,
         uid: String,
         lang: Lang,
         pal: Palette,
-        cx: &mut App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (groups, user_name) = {
+        if self.atg_last_uid != uid {
+            self.atg_last_uid = uid.clone();
+            self.atg_search_query.clear();
+            let inp = self.atg_search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                inp.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+        }
+        let q_fold = crate::ui::sidebar::fold_vi_search(self.atg_search_query.trim());
+        let (groups, user_name, has_any_group) = {
             let s = self.store.read(cx);
-            let groups: Vec<api::Thread> = s.threads.iter().filter(|t| t.group).cloned().collect();
+            let all_groups: Vec<api::Thread> =
+                s.threads.iter().filter(|t| t.group).cloned().collect();
+            let has_any = !all_groups.is_empty();
+            let groups: Vec<api::Thread> = all_groups
+                .into_iter()
+                .filter(|g| {
+                    q_fold.is_empty()
+                        || crate::ui::sidebar::fold_vi_search(&g.name).contains(&q_fold)
+                })
+                .collect();
             let nm = s
                 .threads
                 .iter()
                 .find(|t| t.id == uid)
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| uid.clone());
-            (groups, nm)
+            (groups, nm, has_any)
         };
         let title = if lang.is_en() {
             format!("Add {user_name} to a group")
@@ -2350,24 +2820,29 @@ impl GlobalModalsView {
 
         let mut list = div()
             .id("atg-list-scroll")
-            .max_h(px(300.0))
+            .h(px(300.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(5.0));
 
         if groups.is_empty() {
+            let empty_txt = if !has_any_group {
+                t(
+                    lang,
+                    "Bạn chưa có nhóm chat nào. Hãy tạo nhóm mới.",
+                    "You don't have any group chats yet. Create a new one.",
+                )
+            } else {
+                t(lang, "Không tìm thấy nhóm phù hợp", "No matching groups")
+            };
             list = list.child(
                 div()
-                    .py(px(24.0))
+                    .py(px(28.0))
                     .text_center()
                     .text_size(px(12.5))
                     .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Bạn chưa có nhóm chat nào. Hãy tạo nhóm mới.",
-                        "You don't have any group chats yet. Create a new one.",
-                    )),
+                    .child(empty_txt),
             );
         } else {
             for (gi, g) in groups.iter().enumerate() {
@@ -2467,7 +2942,8 @@ impl GlobalModalsView {
                     .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
+                    .child(Input::new(&self.atg_search_input).cleanable(true))
                     .child(list)
                     .child(
                         div()
@@ -2502,6 +2978,373 @@ impl GlobalModalsView {
             move |_, cx| {
                 st2.update(cx, |s, cx| {
                     s.add_to_group_for = None;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
+
+    fn render_create_reminder_modal(
+        &mut self,
+        lang: Lang,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.rem_create_was_open {
+            self.rem_create_was_open = true;
+            self.rem_create_delay_mins = 60;
+            let inp = self.rem_create_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                inp.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+        }
+
+        let content_val = self.rem_create_input.read(cx).value().trim().to_string();
+        let can_submit = !content_val.is_empty();
+        let due_preview = fmt_time(now_ms() + self.rem_create_delay_mins * 60_000);
+        let thread_name = self
+            .store
+            .read(cx)
+            .active_thread()
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+
+        let mut presets = div().flex().flex_wrap().gap(px(6.0));
+        for (vi_l, en_l, mins) in [
+            ("+15 phút", "+15 min", 15i64),
+            ("+30 phút", "+30 min", 30),
+            ("+1 giờ", "+1 hour", 60),
+            ("+3 giờ", "+3 hours", 180),
+            ("Ngày mai (+24h)", "Tomorrow (+24h)", 1440),
+        ] {
+            let on = self.rem_create_delay_mins == mins;
+            let view_p = cx.entity().clone();
+            presets = presets.child(
+                div()
+                    .id(SharedString::from(format!("crm-preset-{mins}")))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(if on { pal.accent_soft } else { pal.surface2 })
+                    .border_1()
+                    .border_color(if on { pal.accent } else { pal.border })
+                    .text_size(px(12.0))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { pal.accent_fg } else { pal.text2 })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if on { pal.accent_soft } else { pal.surface3 }))
+                    .on_click(move |_, _, cx| {
+                        view_p.update(cx, |this, cx| {
+                            this.rem_create_delay_mins = mins;
+                            cx.notify();
+                        });
+                    })
+                    .child(t(lang, vi_l, en_l)),
+            );
+        }
+
+        let st_c1 = self.store.clone();
+        let st_c2 = self.store.clone();
+        let st_c3 = self.store.clone();
+        let view_sub = cx.entity().clone();
+
+        let card = div()
+            .w(px(460.0))
+            .rounded(px(14.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(modal_header(
+                t(lang, "Tạo nhắc hẹn mới", "Create new reminder"),
+                pal,
+                move |_, cx| {
+                    st_c1.update(cx, |s, cx| {
+                        s.reminder_modal_open = false;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(!thread_name.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(pal.muted)
+                                .child(icon(IconKind::Clock, 13.0, pal.amber))
+                                .child(format!(
+                                    "{}: {thread_name}",
+                                    t(lang, "Hội thoại", "Conversation")
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Nội dung nhắc hẹn", "Reminder content")),
+                            )
+                            .child(Input::new(&self.rem_create_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Thời gian nhắc", "Remind after")),
+                            )
+                            .child(presets)
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text2)
+                                    .child(icon(IconKind::Bell, 13.0, pal.accent_fg))
+                                    .child(format!(
+                                        "{}: {due_preview}",
+                                        t(lang, "Sẽ nhắc lúc", "Scheduled for")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "crm-cancel",
+                                t(lang, "Huỷ", "Cancel"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_c2.update(cx, |s, cx| {
+                                        s.reminder_modal_open = false;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(if can_submit {
+                                action_btn(
+                                    "crm-submit",
+                                    t(lang, "Tạo nhắc hẹn", "Create reminder"),
+                                    true,
+                                    false,
+                                    pal,
+                                    move |window, cx| {
+                                        view_sub.update(cx, |this, cx| {
+                                            this.submit_create_reminder(window, cx);
+                                        });
+                                    },
+                                )
+                            } else {
+                                div()
+                                    .px(px(13.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.surface2)
+                                    .text_size(px(13.0))
+                                    .text_color(pal.faint)
+                                    .opacity(0.6)
+                                    .child(t(lang, "Tạo nhắc hẹn", "Create reminder"))
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+
+        modal_backdrop(
+            "create-reminder-backdrop",
+            pal,
+            move |_, cx| {
+                st_c3.update(cx, |s, cx| {
+                    s.reminder_modal_open = false;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
+
+    fn render_create_todo_modal(
+        &mut self,
+        lang: Lang,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.todo_create_was_open {
+            self.todo_create_was_open = true;
+            let inp = self.todo_create_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                inp.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+        }
+
+        let content_val = self.todo_create_input.read(cx).value().trim().to_string();
+        let can_submit = !content_val.is_empty();
+        let thread_name = self
+            .store
+            .read(cx)
+            .active_thread()
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+
+        let st_c1 = self.store.clone();
+        let st_c2 = self.store.clone();
+        let st_c3 = self.store.clone();
+        let view_sub = cx.entity().clone();
+
+        let card = div()
+            .w(px(460.0))
+            .rounded(px(14.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(modal_header(
+                t(lang, "Giao việc mới (To-Do)", "Create new task (To-Do)"),
+                pal,
+                move |_, cx| {
+                    st_c1.update(cx, |s, cx| {
+                        s.todo_modal_open = false;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(!thread_name.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(pal.muted)
+                                .child(icon(IconKind::CheckSquare, 13.0, pal.accent_fg))
+                                .child(format!(
+                                    "{}: {thread_name}",
+                                    t(lang, "Gắn với hội thoại", "Linked conversation")
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Nội dung công việc", "Task description")),
+                            )
+                            .child(Input::new(&self.todo_create_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "ctd-cancel",
+                                t(lang, "Huỷ", "Cancel"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_c2.update(cx, |s, cx| {
+                                        s.todo_modal_open = false;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(if can_submit {
+                                action_btn(
+                                    "ctd-submit",
+                                    t(lang, "Tạo việc", "Create task"),
+                                    true,
+                                    false,
+                                    pal,
+                                    move |window, cx| {
+                                        view_sub.update(cx, |this, cx| {
+                                            this.submit_create_todo(window, cx);
+                                        });
+                                    },
+                                )
+                            } else {
+                                div()
+                                    .px(px(13.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.surface2)
+                                    .text_size(px(13.0))
+                                    .text_color(pal.faint)
+                                    .opacity(0.6)
+                                    .child(t(lang, "Tạo việc", "Create task"))
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+
+        modal_backdrop(
+            "create-todo-backdrop",
+            pal,
+            move |_, cx| {
+                st_c3.update(cx, |s, cx| {
+                    s.todo_modal_open = false;
                     cx.notify();
                 });
             },
@@ -3104,8 +3947,35 @@ impl GlobalModalsView {
         let st_cl3 = self.store.clone();
         let st_copy = self.store.clone();
 
-        let mut foot_right = div().flex().items_center().gap(px(8.0));
+        let mut foot_right = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0));
         if let Some(item) = preview.restore_item.clone() {
+            if item.trashed {
+                let st_del = self.store.clone();
+                let item_del = item.clone();
+                foot_right = foot_right.child(action_btn(
+                    "mprev-perm-delete",
+                    t(lang, "Xoá hẳn", "Delete permanently"),
+                    false,
+                    true,
+                    pal,
+                    move |_, cx| {
+                        st_del.update(cx, |s, cx| {
+                            s.msg_preview_modal = None;
+                            cx.notify();
+                        });
+                        chat_actions::permanently_delete_trashed_msg_now(
+                            st_del.clone(),
+                            item_del.clone(),
+                            cx,
+                        );
+                    },
+                ));
+            }
             let st_rest = self.store.clone();
             foot_right = foot_right.child(action_btn(
                 "mprev-restore",
@@ -3245,14 +4115,26 @@ impl GlobalModalsView {
                     .when(!preview.hint.trim().is_empty(), |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex_shrink_0()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap(px(6.0))
                                 .text_size(px(12.0))
                                 .text_color(pal.muted)
-                                .child(icon(IconKind::Info, 13.0, pal.muted))
-                                .child(preview.hint.clone()),
+                                .child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .flex_shrink_0()
+                                        .child(icon(IconKind::Info, 13.0, pal.muted)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(preview.hint.clone()),
+                                ),
                         )
                     }),
             )
@@ -3799,7 +4681,10 @@ impl Render for GlobalModalsView {
             lang,
             pal,
             forward_indices,
+            forward_media,
             poll_modal_open,
+            reminder_modal_open,
+            todo_modal_open,
             poll_detail_modal,
             hide_conv_for,
             confirm_thread_act,
@@ -3823,7 +4708,10 @@ impl Render for GlobalModalsView {
                 s.lang(),
                 palette(&s.shell_settings.theme),
                 fwd,
+                s.forward_media.clone(),
                 s.poll_modal_open,
+                s.reminder_modal_open,
+                s.todo_modal_open,
                 s.poll_detail_modal.clone(),
                 s.hide_conv_for.clone(),
                 s.confirm_thread_act.clone(),
@@ -3837,10 +4725,103 @@ impl Render for GlobalModalsView {
             )
         };
 
+        if self.last_lang != lang {
+            self.last_lang = lang;
+            let fwd_s = self.forward_search_input.clone();
+            let fwd_n = self.forward_note_input.clone();
+            let pq = self.poll_question_input.clone();
+            let pa = self.poll_add_opt_input.clone();
+            let rem_e = self.rem_edit_input.clone();
+            let rem_c = self.rem_create_input.clone();
+            let todo_c = self.todo_create_input.clone();
+            let lbl_n = self.label_name_input.clone();
+            let atg_s = self.atg_search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                fwd_s.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(
+                            lang,
+                            "Tìm người nhận, nhóm hoặc Cloud…",
+                            "Search contacts, groups, or Cloud…",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                fwd_n.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(
+                            lang,
+                            "Nhập tin nhắn kèm theo (tuỳ chọn)…",
+                            "Add a companion message (optional)…",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                pq.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Đặt câu hỏi bình chọn…", "Ask a question…"),
+                        window,
+                        cx,
+                    );
+                });
+                pa.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(
+                            lang,
+                            "Tên lựa chọn mới… (Enter để thêm)",
+                            "New option… (Press Enter to add)",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                rem_e.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nội dung nhắc hẹn…", "Reminder content…"),
+                        window,
+                        cx,
+                    );
+                });
+                rem_c.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nhập nội dung nhắc hẹn…", "Enter reminder content…"),
+                        window,
+                        cx,
+                    );
+                });
+                todo_c.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nhập nội dung công việc…", "Enter task description…"),
+                        window,
+                        cx,
+                    );
+                });
+                lbl_n.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nhập tên thẻ phân loại…", "Enter label name…"),
+                        window,
+                        cx,
+                    );
+                });
+                atg_s.update(cx, |i, cx| {
+                    i.set_placeholder(t(lang, "Tìm nhóm…", "Search groups…"), window, cx);
+                });
+            });
+        }
+
         let mut layers: Vec<AnyElement> = Vec::new();
 
-        if !forward_indices.is_empty() {
-            if let Some(el) = self.render_forward_dialog(forward_indices, lang, pal, window, cx) {
+        if !forward_indices.is_empty() || forward_media.is_some() {
+            if let Some(el) = self.render_forward_dialog(
+                forward_indices,
+                forward_media,
+                lang,
+                pal,
+                window,
+                cx,
+            ) {
                 layers.push(el);
             }
         }
@@ -3848,6 +4829,12 @@ impl Render for GlobalModalsView {
             if let Some(el) = self.render_create_poll_modal(lang, pal, window, cx) {
                 layers.push(el);
             }
+        }
+        if reminder_modal_open {
+            layers.push(self.render_create_reminder_modal(lang, pal, window, cx));
+        }
+        if todo_modal_open {
+            layers.push(self.render_create_todo_modal(lang, pal, window, cx));
         }
         if let Some(pd) = poll_detail_modal {
             layers.push(self.render_poll_detail_modal(pd, lang, pal, cx));
@@ -3859,7 +4846,7 @@ impl Render for GlobalModalsView {
             layers.push(self.render_confirm_thread_modal(tid, act, name, lang, pal));
         }
         if let Some(uid) = add_to_group_for {
-            layers.push(self.render_add_to_group_modal(uid, lang, pal, cx));
+            layers.push(self.render_add_to_group_modal(uid, lang, pal, window, cx));
         }
         if let Some(rem) = reminder_detail {
             layers.push(self.render_reminder_detail_modal(rem, lang, pal, window, cx));

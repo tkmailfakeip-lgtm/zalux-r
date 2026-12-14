@@ -106,6 +106,11 @@ pub fn load_gifs(store: Entity<AppStore>, query: String, cx: &mut App) {
 
 pub fn send_gif_now(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
     let tid = store.update(cx, |s, cx| {
+        if s.is_active_group_send_locked() {
+            s.sticker_open = false;
+            cx.notify();
+            return None;
+        }
         let Some(tid) = s.active.clone() else {
             let lang = s.lang();
             s.show_toast(
@@ -563,8 +568,15 @@ pub fn open_sticker_pack_preview(store: Entity<AppStore>, cat: i64, cx: &mut App
 }
 
 pub fn send_sticker_now(store: Entity<AppStore>, sid: i64, cat: i64, kind: i64, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
-        return;
+    let tid = {
+        let s = store.read(cx);
+        if s.is_active_group_send_locked() {
+            return;
+        }
+        let Some(tid) = s.active.clone() else {
+            return;
+        };
+        tid
     };
     note_sticker_recent(store.clone(), sid, cat, kind, cx);
     store.update(cx, |s, cx| {

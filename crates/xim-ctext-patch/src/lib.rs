@@ -95,6 +95,40 @@ impl fmt::Display for DecodeError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrCharset {
+    Iso8859_1,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_9,
+    Iso8859_15,
+    Tis620,
+}
+
+fn push_with_encoding(out: &mut String, enc: &'static encoding_rs::Encoding, slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
+    let (decoded, _) = enc.decode_without_bom_handling(slice);
+    out.push_str(&decoded);
+}
+
+fn push_gr_segment(out: &mut String, charset: GrCharset, slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
+    match charset {
+        GrCharset::Iso8859_1 => push_utf8_or_latin1(out, slice),
+        GrCharset::Iso8859_2 => push_with_encoding(out, encoding_rs::ISO_8859_2, slice),
+        GrCharset::Iso8859_3 => push_with_encoding(out, encoding_rs::ISO_8859_3, slice),
+        GrCharset::Iso8859_4 => push_with_encoding(out, encoding_rs::ISO_8859_4, slice),
+        GrCharset::Iso8859_9 => push_with_encoding(out, encoding_rs::WINDOWS_1254, slice),
+        GrCharset::Iso8859_15 => push_with_encoding(out, encoding_rs::ISO_8859_15, slice),
+        GrCharset::Tis620 => push_with_encoding(out, encoding_rs::WINDOWS_874, slice),
+    }
+}
+
 fn push_utf8_or_latin1(out: &mut String, slice: &[u8]) {
     if slice.is_empty() {
         return;
@@ -161,6 +195,7 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0usize;
     let len = bytes.len();
+    let mut gr_charset = GrCharset::Iso8859_1;
 
     while i < len {
         if bytes[i] != 0x1B {
@@ -168,7 +203,7 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
             while i < len && bytes[i] != 0x1B {
                 i += 1;
             }
-            push_utf8_or_latin1(&mut out, &bytes[start..i]);
+            push_gr_segment(&mut out, gr_charset, &bytes[start..i]);
             continue;
         }
 
@@ -180,6 +215,7 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
             if let Some(end_rel) = find_subslice(rest, UTF8_END) {
                 out.push_str(&String::from_utf8_lossy(&rest[..end_rel]));
                 i += end_rel + UTF8_END.len();
+                gr_charset = GrCharset::Iso8859_1;
             } else if let Some(next_esc) = rest.iter().position(|&b| b == 0x1B) {
                 out.push_str(&String::from_utf8_lossy(&rest[..next_esc]));
                 i += next_esc;
@@ -192,6 +228,7 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
 
         // 2. Return from UTF-8 mode: ESC % @ (`0x1B 0x25 0x40`)
         if i + 2 < len && bytes[i + 1] == 0x25 && bytes[i + 2] == 0x40 {
+            gr_charset = GrCharset::Iso8859_1;
             i += 3;
             continue;
         }
@@ -205,10 +242,24 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
             let seg_end = seg_start.saturating_add(seg_len).min(len);
             let seg = &bytes[seg_start..seg_end];
             if let Some(stx) = seg.iter().position(|&b| b == 0x02) {
+                let enc_name = &seg[..stx];
                 let payload = &seg[stx + 1..];
-                out.push_str(&String::from_utf8_lossy(payload));
+                if enc_name.eq_ignore_ascii_case(b"iso8859-2")
+                    || enc_name.eq_ignore_ascii_case(b"iso-8859-2")
+                    || enc_name.eq_ignore_ascii_case(b"latin2")
+                {
+                    push_with_encoding(&mut out, encoding_rs::ISO_8859_2, payload);
+                } else if enc_name.eq_ignore_ascii_case(b"iso8859-15")
+                    || enc_name.eq_ignore_ascii_case(b"iso-8859-15")
+                {
+                    push_with_encoding(&mut out, encoding_rs::ISO_8859_15, payload);
+                } else if let Some(enc) = encoding_rs::Encoding::for_label(enc_name) {
+                    push_with_encoding(&mut out, enc, payload);
+                } else {
+                    out.push_str(&String::from_utf8_lossy(payload));
+                }
             } else {
-                push_utf8_or_latin1(&mut out, seg);
+                push_gr_segment(&mut out, gr_charset, seg);
             }
             i = seg_end;
             continue;
@@ -226,7 +277,23 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
         }
 
         // 5. Standard 3-byte G0/G1 designation: ESC ( X, ESC ) X, ESC - X, ESC $ X
-        if i + 2 < len && matches!(bytes[i + 1], 0x28 | 0x29 | 0x2D) {
+        //    Track `ESC - X` GR charset so ISO-8859-2 (ESC - B: Vietnamese `đ`, `Đ`, `ă`, `Ă`)
+        //    decodes cleanly instead of falling back to Latin-1 (`ð`, `Ð`, `ã`, `Ã`).
+        if i + 2 < len && bytes[i + 1] == 0x2D {
+            gr_charset = match bytes[i + 2] {
+                0x41 => GrCharset::Iso8859_1,  // ESC - A (Latin-1)
+                0x42 => GrCharset::Iso8859_2,  // ESC - B (Latin-2: đ/Đ/ă/Ă)
+                0x43 => GrCharset::Iso8859_3,  // ESC - C (Latin-3)
+                0x44 => GrCharset::Iso8859_4,  // ESC - D (Latin-4)
+                0x4D => GrCharset::Iso8859_9,  // ESC - M (Latin-5)
+                0x54 => GrCharset::Tis620,     // ESC - T (TIS-620)
+                0x62 => GrCharset::Iso8859_15, // ESC - b (Latin-9)
+                _ => GrCharset::Iso8859_1,
+            };
+            i += 3;
+            continue;
+        }
+        if i + 2 < len && matches!(bytes[i + 1], 0x28 | 0x29) {
             i += 3;
             continue;
         }
@@ -303,5 +370,50 @@ mod tests {
             compound_text_to_utf8("nè ư á Tiếng Việt".as_bytes()).unwrap(),
             "nè ư á Tiếng Việt"
         );
+    }
+
+    #[test]
+    fn vietnamese_iso_8859_2_d_stroke_and_a_breve_decode_accurately() {
+        // Issue #42: XIM/fcitx5 sends `ESC - B` (ISO-8859-2) for `đ` (0xF0), `Đ` (0xD0), `ă` (0xE3), `Ă` (0xC3).
+        // Previously `ESC - B` was discarded, causing `đ` -> `ð` (Icelandic eth)!
+        assert_eq!(
+            compound_text_to_utf8(&[0x1B, 0x2D, 0x42, 0xF0]).unwrap(),
+            "đ"
+        );
+        assert_eq!(
+            compound_text_to_utf8(&[0x1B, 0x2D, 0x42, 0xD0]).unwrap(),
+            "Đ"
+        );
+        assert_eq!(
+            compound_text_to_utf8(&[0x1B, 0x2D, 0x42, 0xE3, 0xC3]).unwrap(),
+            "ăĂ"
+        );
+        // Mixed word: "được" = ESC - B 0xF0 + ESC % G "ượ" ESC % @ + "c"
+        let mut word = alloc::vec![0x1B, 0x2D, 0x42, 0xF0];
+        word.extend_from_slice(&utf8_to_compound_text("ượ"));
+        word.push(b'c');
+        assert_eq!(compound_text_to_utf8(&word).unwrap(), "được");
+
+        // Switch back from ISO-8859-2 to ISO-8859-1 via `ESC - A`
+        let seq = &[0x1B, 0x2D, 0x42, 0xF0, b' ', 0x1B, 0x2D, 0x41, 0xE1];
+        assert_eq!(compound_text_to_utf8(seq).unwrap(), "đ á");
+
+        // Extended segment with iso8859-2 label
+        let seg_body = b"iso8859-2\x02\xF0\xE3";
+        let mut ext = alloc::vec![
+            0x1B,
+            0x25,
+            0x2F,
+            b'1',
+            ((seg_body.len() >> 7) as u8) | 0x80,
+            ((seg_body.len() & 0x7F) as u8) | 0x80,
+        ];
+        ext.extend_from_slice(seg_body);
+        assert_eq!(compound_text_to_utf8(&ext).unwrap(), "đă");
+
+        // ISO-8859-2 byte sequence starting with 0xEF 0xBB 0xBF must NOT be sniffed as UTF-8 BOM.
+        let bom_like = &[0x1B, 0x2D, 0x42, 0xEF, 0xBB, 0xBF];
+        let decoded = compound_text_to_utf8(bom_like).unwrap();
+        assert_eq!(decoded.chars().count(), 3);
     }
 }

@@ -19,6 +19,7 @@ use crate::app::types::{
 };
 use crate::app::{
     copy_image_to_clipboard, copy_to_clipboard, is_image_path, open_local, pick_files_native,
+    pick_folder_native,
     read_clipboard_media,
     spawn_bg, trim_c_heap_throttled,
 };
@@ -502,17 +503,201 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, hoặc sau khi tạo nhóm).
-pub fn open_direct_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
+/// Tạo bản ghi hội thoại tạm thời trong `s.threads` khi mở chat 1-1 với người chưa từng nhắn tin
+/// (ví dụ thành viên lạ trong nhóm) để tiêu đề/avatar hiển thị đúng ngay và không bị mất khi
+/// `load_threads_async` làm mới danh sách từ server.
+fn ensure_direct_thread_placeholder(
+    s: &mut AppStore,
+    tid: &str,
+    hint_name: Option<&str>,
+    hint_avatar: Option<&str>,
+) {
     if tid.is_empty() {
         return;
     }
-    store.update(cx, |s, cx| {
+    let clean_hint_name = hint_name.map(str::trim).filter(|v| !v.is_empty());
+    let clean_hint_avatar = hint_avatar.map(str::trim).filter(|v| !v.is_empty());
+
+    if let Some(existing) = s.threads.iter_mut().find(|t| t.id == tid) {
+        if let Some(hn) = clean_hint_name {
+            if existing.name.trim().is_empty() || existing.name.trim() == tid {
+                existing.name = hn.to_string();
+            }
+        }
+        if let Some(ha) = clean_hint_avatar {
+            if existing.avatar.trim().is_empty() {
+                existing.avatar = ha.to_string();
+            }
+        }
+        return;
+    }
+    let mut name = clean_hint_name.unwrap_or("").to_string();
+    let mut avatar = clean_hint_avatar.unwrap_or("").to_string();
+    let is_friend = s.friends.iter().any(|f| f.uid == tid);
+
+    if name.trim().is_empty() || avatar.trim().is_empty() {
+        if let Some(pc) = s.person_card.as_ref().filter(|p| p.uid == tid) {
+            if name.trim().is_empty() {
+                name = pc.name.clone();
+            }
+            if avatar.trim().is_empty() {
+                avatar = pc.avatar.clone();
+            }
+        }
+    }
+    if name.trim().is_empty() || avatar.trim().is_empty() {
+        if let Some(f) = s.friends.iter().find(|f| f.uid == tid) {
+            if name.trim().is_empty() {
+                name = if !f.name.trim().is_empty() {
+                    f.name.clone()
+                } else {
+                    f.zalo_name.clone()
+                };
+            }
+            if avatar.trim().is_empty() {
+                avatar = f.avatar.clone();
+            }
+        }
+    }
+    if name.trim().is_empty() || avatar.trim().is_empty() {
+        let member = s
+            .group_info
+            .members
+            .iter()
+            .find(|m| m.uid == tid)
+            .or_else(|| {
+                s.group_info_cache
+                    .values()
+                    .flat_map(|gi| gi.members.iter())
+                    .find(|m| m.uid == tid)
+            });
+        if let Some(m) = member {
+            if name.trim().is_empty() {
+                name = m.name.clone();
+            }
+            if avatar.trim().is_empty() {
+                avatar = m.avatar.clone();
+            }
+        }
+    }
+    if name.trim().is_empty() {
+        name = tid.to_string();
+    }
+
+    s.threads.push(api::Thread {
+        id: tid.to_string(),
+        name,
+        avatar,
+        is_friend,
+        derived: true,
+        ..Default::default()
+    });
+}
+
+/// Đối chiếu hội thoại đang mở (`active`) sau khi `api::threads()` trả danh sách mới.
+/// Trả về `true` nếu cần xoá `s.active` (chỉ khi một nhóm thật đã biến mất khỏi danh sách).
+/// Hội thoại 1-1 mới mở (vd nhắn tin cho người lạ từ nhóm) chưa có trên server được giữ nguyên
+/// để không đá người dùng về màn hình "Chọn một hội thoại" giữa lúc đang gõ.
+fn reconcile_active_after_threads_refresh(
+    active: Option<&str>,
+    prev_by_id: &HashMap<String, api::Thread>,
+    list: &mut Vec<api::Thread>,
+) -> bool {
+    let Some(aid) = active else {
+        return false;
+    };
+    if list.iter().any(|t| t.id == aid) {
+        return false;
+    }
+    if let Some(prev) = prev_by_id.get(aid) {
+        if prev.group && !prev.derived {
+            return true;
+        }
+        list.push(prev.clone());
+    }
+    false
+}
+
+/// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, thành viên nhóm, hoặc sau khi tạo nhóm).
+pub fn open_direct_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
+    open_direct_chat_with_hint(store, tid, None, None, cx);
+}
+
+/// Mở khung chat với 1 thread/uid kèm gợi ý `hint_name` / `hint_avatar` (vd từ Danh thiếp Zalo vCard)
+/// để hiển thị đúng tên & avatar ngay lập tức, đồng thời gọi nền `api::user_profile` nếu vẫn thiếu tên/avatar.
+pub fn open_direct_chat_with_hint(
+    store: Entity<AppStore>,
+    tid: String,
+    hint_name: Option<String>,
+    hint_avatar: Option<String>,
+    cx: &mut App,
+) {
+    if tid.is_empty() {
+        return;
+    }
+    let (needs_profile_fetch, sess_gen) = store.update(cx, |s, cx| {
+        ensure_direct_thread_placeholder(s, &tid, hint_name.as_deref(), hint_avatar.as_deref());
         s.rail_tab = 0;
         s.person_card = None;
+        let needs_fetch = s
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| {
+                !t.group
+                    && !t.oa
+                    && !t.cloud
+                    && tid.chars().all(|c| c.is_ascii_digit())
+                    && (t.name.trim().is_empty()
+                        || t.name.trim() == tid
+                        || t.avatar.trim().is_empty())
+            })
+            .unwrap_or(false);
         cx.notify();
+        (needs_fetch, s.session_gen)
     });
-    select_thread(store, tid, cx);
+    select_thread(store.clone(), tid.clone(), cx);
+
+    if needs_profile_fetch {
+        let uid_bg = tid.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let res = spawn_bg(async move { api::user_profile(&uid_bg).await }).await;
+            let Ok(Ok(prof)) = res else {
+                return;
+            };
+            let best_name = if !prof.name.trim().is_empty() {
+                prof.name.trim().to_string()
+            } else {
+                prof.zalo_name.trim().to_string()
+            };
+            let best_avatar = prof.avatar.trim().to_string();
+            if best_name.is_empty() && best_avatar.is_empty() {
+                return;
+            }
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    let mut changed = false;
+                    if !best_name.is_empty()
+                        && (t.name.trim().is_empty() || t.name.trim() == tid)
+                    {
+                        t.name = best_name;
+                        changed = true;
+                    }
+                    if !best_avatar.is_empty() && t.avatar.trim().is_empty() {
+                        t.avatar = best_avatar;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 /// Tầng 1 tức thì (< 10ms): dựng danh sách hội thoại + mở hội thoại đầu từ SQLite cục bộ.
@@ -674,6 +859,9 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         if t.avatar.trim().is_empty() && !prev.avatar.trim().is_empty() {
                             t.avatar = prev.avatar.clone();
                         }
+                        if prev.has_my_msg {
+                            t.has_my_msg = true;
+                        }
 
                         // Bảo vệ đơn điệu: nếu WS live vừa đẩy tin mới hơn bản chụp HTTP (`prev.last_ts > t.last_ts`),
                         // tuyệt đối không ghi đè lùi `last_ts`, `last`, `last_mine`, `last_sender`, `last_reaction` và `unread`!
@@ -719,10 +907,11 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     api::sort_threads(&mut list);
                 }
 
-                let active_exists = active
-                    .as_ref()
-                    .map(|a| list.iter().any(|t| &t.id == a))
-                    .unwrap_or(false);
+                let should_clear_active = reconcile_active_after_threads_refresh(
+                    active.as_deref(),
+                    &prev_by_id,
+                    &mut list,
+                );
                 let reload_active = active.as_ref().and_then(|aid| {
                     let t = list.iter().find(|t| &t.id == aid)?;
                     let prev_ts = prev_by_id.get(aid).map(|p| p.last_ts).unwrap_or(0);
@@ -765,12 +954,12 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 store.update(cx, |s, cx| {
                     let changed = s.threads != list
                         || s.conv_labels != labels
-                        || (active.is_some() && !active_exists);
+                        || should_clear_active;
                     s.loading_threads = false;
                     if changed {
                         s.conv_labels = labels;
                         s.threads = list;
-                        if active.is_some() && !active_exists {
+                        if should_clear_active {
                             s.active = None;
                         }
                         s.sync_unread_badge();
@@ -907,8 +1096,20 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
     }
     if store.read(cx).active.as_deref() == Some(tid.as_str()) {
         store.update(cx, |s, cx| {
+            let mut dirty = false;
             if s.compact_sidebar_open {
                 s.compact_sidebar_open = false;
+                dirty = true;
+            }
+            if s.collapsed_drawer_open || s.unread_peek_open {
+                s.collapsed_drawer_open = false;
+                s.unread_peek_open = false;
+                dirty = true;
+            }
+            if s.dismiss_peek_bubble(&tid, false) {
+                dirty = true;
+            }
+            if dirty {
                 cx.notify();
             }
             cx.emit(AppEvent::FocusComposer);
@@ -950,6 +1151,9 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
 
         s.sticker_open = false;
         s.compact_sidebar_open = false;
+        s.collapsed_drawer_open = false;
+        s.unread_peek_open = false;
+        s.dismiss_peek_bubble(&tid, false);
         if scroll_bottom {
             s.reveal_hidden_msgs = false;
         }
@@ -957,7 +1161,6 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.msg_menu = None;
         s.menu_more = false;
         s.react_for = None;
-        s.reply_to = None;
         s.pinned_index = 0;
         s.pinned.clear();
         s.media = api::media_cached(&tid).unwrap_or_default();
@@ -982,9 +1185,13 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.chat_search_hits.clear();
         s.chat_search_idx = 0;
         s.poll_modal_open = false;
+        s.reminder_modal_open = false;
+        s.todo_modal_open = false;
+        s.send_card_open = false;
         s.select_mode = false;
         s.selected_msgs.clear();
         s.forward_batch = None;
+        s.forward_media = None;
         s.side_ctx = None;
         s.thread_menu = None;
         s.thread_mute_sub = false;
@@ -1025,7 +1232,12 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             .unwrap_or((false, false));
 
         let show_info = s.show_info;
+        // Lưu nháp riêng của hội thoại cũ (nếu đang nhập/dán ảnh dở) và nạp nháp riêng của hội thoại mới
+        // (hoặc làm mới hoàn toàn nếu hội thoại mới chưa có nháp).
+        s.switch_composer_draft(&tid, now_ms());
+        let next_draft = s.draft.clone();
         s.active = Some(tid.clone());
+        cx.emit(AppEvent::ComposerSetDraft(next_draft));
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
         (
@@ -1244,7 +1456,7 @@ pub fn apply_loaded_messages(
         store.messages = final_list;
         store.bump_messages_rev();
     }
-    if !unchanged && !preserve_older && (force_scroll || store.at_bottom) {
+    if force_scroll || (!unchanged && !preserve_older && store.at_bottom) {
         store.scroll_seq = store.scroll_seq.saturating_add(1);
         store.at_bottom = true;
         cx.emit(AppEvent::ScrollChatBottom);
@@ -1634,7 +1846,10 @@ async fn load_chat_async_inner(
                     // Đồng bộ avatar/member_avatars/total lên danh sách thread sidebar một cách ổn định
                     // (không ghi đè xáo trộn `member_avatars` đang hiển thị trừ khi đang trống hoặc thêm mới).
                     if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
-                        if !g.avatar.is_empty() && th.avatar.is_empty() {
+                        if !g.name.trim().is_empty() && th.name != g.name {
+                            th.name = g.name.clone();
+                        }
+                        if !g.avatar.trim().is_empty() && th.avatar != g.avatar {
                             th.avatar = g.avatar.clone();
                         }
                         if !g.member_avatars.is_empty()
@@ -2077,6 +2292,9 @@ pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
     let (pending, draft, rich_styles) = {
         let s = store.read(cx);
         (
@@ -2087,9 +2305,7 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
     };
     if !pending.is_empty() {
         store.update(cx, |s, cx| {
-            s.pending_attachments.clear();
-            s.draft.clear();
-            s.rich_styles_json = None;
+            s.clear_active_draft();
             cx.emit(AppEvent::ComposerSetDraft(String::new()));
             cx.notify();
         });
@@ -2104,11 +2320,12 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
 
 /// Đưa danh sách ảnh/tệp vào thanh preview phía trên ô soạn tin (tối đa 10 mục).
 pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
-    if paths.is_empty() {
+    if paths.is_empty() || store.read(cx).is_active_group_send_locked() {
         return;
     }
     store.update(cx, |s, cx| {
         let mut added = 0usize;
+        let mut skipped_dirs = 0usize;
         for path in paths {
             if s.pending_attachments.len() >= 10 {
                 let msg = i18n::t(
@@ -2123,6 +2340,10 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
                 continue;
             }
             let p = Path::new(&path);
+            if p.is_dir() {
+                skipped_dirs += 1;
+                continue;
+            }
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2139,8 +2360,17 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
             added += 1;
         }
         if added > 0 {
+            s.sync_active_draft(now_ms());
             cx.emit(AppEvent::FocusComposer);
             cx.notify();
+        }
+        if skipped_dirs > 0 {
+            let msg = i18n::t(
+                s.lang(),
+                "Không hỗ trợ kéo-thả thư mục, vui lòng chọn tệp hoặc nén thành .zip",
+                "Folders cannot be dropped directly — please select files or zip the folder",
+            );
+            s.show_toast(msg, true, cx);
         }
     });
 }
@@ -2150,6 +2380,7 @@ pub fn remove_pending_attachment(store: Entity<AppStore>, path: &str, cx: &mut A
         let before = s.pending_attachments.len();
         s.pending_attachments.retain(|x| x.path != path);
         if s.pending_attachments.len() != before {
+            s.sync_active_draft(now_ms());
             cx.notify();
         }
     });
@@ -2159,6 +2390,7 @@ pub fn clear_pending_attachments(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         if !s.pending_attachments.is_empty() {
             s.pending_attachments.clear();
+            s.sync_active_draft(now_ms());
             cx.notify();
         }
     });
@@ -2200,57 +2432,134 @@ pub fn send_pending_with_caption(
     });
 
     let sess_gen = store.read(cx).session_gen;
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let caption_bg = caption.clone();
-        let (sent, caption_attached, errors) = spawn_bg(async move {
-            let mut sent = 0usize;
-            let mut caption_attached = false;
-            let mut img_pos = 0usize;
-            let mut errors = Vec::new();
-            for (i, item) in items.iter().enumerate() {
-                let cap = if !caption_bg.is_empty() && last_img_idx == Some(i) {
-                    caption_attached = true;
-                    caption_bg.as_str()
-                } else {
-                    ""
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<(Result<(), String>, bool)>();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel_flag.clone();
+    let tid_bg = tid.clone();
+    let caption_bg = caption.clone();
+    let _worker = spawn_bg(async move {
+        let mut jobs: Vec<(String, String, Option<api::PhotoGroupMeta>, bool)> =
+            Vec::with_capacity(items.len());
+        let mut img_pos = 0usize;
+        for (i, item) in items.into_iter().enumerate() {
+            let cap_attached = !caption_bg.is_empty() && last_img_idx == Some(i);
+            let cap = if cap_attached {
+                caption_bg.clone()
+            } else {
+                String::new()
+            };
+            let pg = if groupable_total > 1
+                && item.is_image
+                && zalo_app::media::is_groupable_image_path(&item.path)
+            {
+                let meta = api::PhotoGroupMeta {
+                    group_layout_id: group_layout_id.clone(),
+                    id_in_group: img_pos,
+                    total_item_in_group: groupable_total,
                 };
-                let pg = if groupable_total > 1
-                    && item.is_image
-                    && zalo_app::media::is_groupable_image_path(&item.path)
-                {
-                    let meta = api::PhotoGroupMeta {
-                        group_layout_id: group_layout_id.clone(),
-                        id_in_group: img_pos,
-                        total_item_in_group: groupable_total,
-                    };
-                    img_pos += 1;
-                    Some(meta)
-                } else {
-                    None
-                };
-                match api::send_file_with_options(&tid_bg, &item.path, cap, pg.as_ref()).await {
-                    Ok(()) => sent += 1,
-                    Err(e) => errors.push(e),
+                img_pos += 1;
+                Some(meta)
+            } else {
+                None
+            };
+            jobs.push((item.path, cap, pg, cap_attached));
+        }
+        // Album ảnh phải gửi tuần tự để giữ đúng thứ tự `idInGroup`; tệp thường gửi song song tối đa 3 luồng.
+        if groupable_total > 1 || jobs.len() <= 1 {
+            for (path, cap, pg, cap_attached) in jobs {
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let res = api::send_file_with_options(&tid_bg, &path, &cap, pg.as_ref()).await;
+                let _ = done_tx.send((res, cap_attached));
+            }
+        } else {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (path, cap, pg, cap_attached) in jobs {
+                let sem = sem.clone();
+                let tid_i = tid_bg.clone();
+                let tx_i = done_tx.clone();
+                let cancel_i = cancel_bg.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await;
+                    if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = api::send_file_with_options(&tid_i, &path, &cap, pg.as_ref()).await;
+                    let _ = tx_i.send((res, cap_attached));
+                }));
+            }
+            for h in handles {
+                if let Err(e) = h.await {
+                    let _ = done_tx.send((Err(format!("lỗi tác vụ gửi tệp: {e}")), false));
                 }
             }
-            (sent, caption_attached, errors)
-        })
-        .await
-        .unwrap_or((0, false, Vec::new()));
+        }
+    });
 
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut sent = 0usize;
+        let mut caption_attached = false;
+        while let Some(first) = done_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(more) = done_rx.try_recv() {
+                batch.push(more);
+            }
+            let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            let mut batch_ok = false;
+            for (res, cap_attached) in batch {
+                match res {
+                    Ok(()) => {
+                        if cap_attached {
+                            caption_attached = true;
+                        }
+                        sent += 1;
+                        batch_ok = true;
+                    }
+                    Err(err) => {
+                        store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                    }
+                }
+            }
+            if batch_ok {
+                reload_chat_async(store.clone(), tid.clone(), cx).await;
+            }
+        }
         let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
         if !still_valid {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        for err in errors {
-            store.update(cx, |s, cx| s.show_toast(err, true, cx));
-        }
         if !caption.is_empty() && !caption_attached {
-            cx.update(|cx| send_text_payload(store.clone(), caption, None, cx));
+            // Gửi caption vào đúng `tid` ban đầu, tuyệt đối không đọc `s.active` nếu người dùng đã chuyển hội thoại.
+            let text = emoji_shortcode::to_zalo_wire_emoticons(
+                &emoji_shortcode::convert_all_shortcodes(caption.trim()),
+            );
+            if !text.is_empty() {
+                let tid_cap = tid.clone();
+                let res = spawn_bg(async move {
+                    api::send_text(&tid_cap, &text).await
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(err) = res {
+                    store.update(cx, |s, cx| {
+                        if s.logged_in && s.session_gen == sess_gen {
+                            s.show_toast(err, true, cx);
+                        }
+                    });
+                } else {
+                    sent += 1;
+                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+                }
+            }
         }
         if sent > 0 {
-            reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
         }
     })
@@ -2271,6 +2580,9 @@ pub fn send_text_payload(
     }
 
     let prepared = store.update(cx, |s, cx| {
+        if s.is_active_group_send_locked() {
+            return None;
+        }
         let tid = s.active.clone()?;
         let (compiled_text, rich_styles) = if let Some(st) =
             explicit_styles.filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
@@ -2302,6 +2614,7 @@ pub fn send_text_payload(
         s.draft.clear();
         s.composer_fmt.clear_content();
         s.rich_styles_json = None;
+        s.sync_active_draft(now_ms());
         s.sticker_open = false;
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
 
@@ -2524,26 +2837,226 @@ pub fn send_text_payload(
 }
 
 pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
-    let lang = store.read(cx).lang();
-    let title = i18n::t(
-        lang,
-        "Chọn tệp để gửi (tối đa 5)",
-        "Choose files to send (up to 5)",
-    )
-    .to_string();
+    let (sess_gen, tid_opt, lang) = {
+        let s = store.read(cx);
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return;
+        }
+        (s.session_gen, s.active.clone(), s.lang())
+    };
+    let Some(tid) = tid_opt else {
+        return;
+    };
+    let title = i18n::t(lang, "Chọn tệp để gửi", "Choose files to send").to_string();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut paths = spawn_bg(async move { pick_files_native(&title, false, true).await })
             .await
             .unwrap_or_default();
-        paths.truncate(5);
-        if !paths.is_empty() {
+        paths.truncate(50);
+        if paths.is_empty() {
+            return;
+        }
+        let still_valid = store.read_with(cx, |s, _| {
+            s.logged_in && s.session_gen == sess_gen && s.active.as_deref() == Some(tid.as_str())
+        });
+        if still_valid {
             cx.update(|cx| send_files_now(store, paths, cx));
         }
     })
     .detach();
 }
 
+/// Chọn một thư mục, nén ở nền rồi gửi đúng chuẩn tin nhắn thư mục Zalo PC (`fType = 2`, `fdata`),
+/// đồng thời nhớ đường dẫn thư mục gốc trên máy để bấm mở trực tiếp không cần giải nén lại.
+pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
+    static FOLDER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
+        return;
+    };
+    let lang = store.read(cx).lang();
+    let title = i18n::t(lang, "Chọn thư mục để gửi", "Choose a folder to send").to_string();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let picked = spawn_bg(async move { pick_folder_native(&title, None).await })
+            .await
+            .ok()
+            .flatten();
+        let Some(dir) = picked else {
+            return;
+        };
+        let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+        if !still_valid {
+            return;
+        }
+        let folder_label = Path::new(&dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                let msg = if s.lang().is_en() {
+                    format!("Preparing folder {folder_label}…")
+                } else {
+                    format!("Đang chuẩn bị thư mục {folder_label}…")
+                };
+                s.show_toast(msg, false, cx);
+            });
+        });
+        let out_root = api::paste_dir();
+        let dir_for_zip = dir.clone();
+        let seq = FOLDER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let zipped = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                crate::app::folder_zip::cleanup_stale(&out_root, Duration::from_secs(24 * 3600));
+                let out_dir = out_root.join(format!("folder-{}-{seq}", now_ms()));
+                crate::app::folder_zip::zip_folder(Path::new(&dir_for_zip), &out_dir)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let zipped = match zipped {
+            Ok(z) => z,
+            Err(e) => {
+                store.update(cx, |s, cx| {
+                    if s.logged_in && s.session_gen == sess_gen {
+                        s.show_toast(e, true, cx);
+                    }
+                });
+                return;
+            }
+        };
+
+        let zip_parent = zipped.zip_path.parent().map(Path::to_path_buf);
+        // Bắt buộc kiểm tra lại phiên đăng nhập TRƯỚC KHI gửi mạng để không bao giờ gửi nhầm tài khoản.
+        let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+        if !still_valid {
+            if let Some(parent) = zip_parent {
+                drop(spawn_bg(async move {
+                    let _ = tokio::fs::remove_dir_all(parent).await;
+                }));
+            }
+            return;
+        }
+
+        let tid_bg = tid.clone();
+        let zip_path_str = zipped.zip_path.to_string_lossy().into_owned();
+        let meta = api::FolderSendMeta {
+            total_files: zipped.total_files,
+            image_count: zipped.image_count,
+            source_dir: Some(std::path::PathBuf::from(&dir)),
+        };
+        let send_res = spawn_bg(async move {
+            let res = api::send_folder(&tid_bg, &zip_path_str, &meta).await;
+            // Dọn tệp zip tạm ngay sau khi tải lên xong (đã lưu đường dẫn thư mục gốc trong `local_files`).
+            if let Some(parent) = zip_parent {
+                let _ = tokio::fs::remove_dir_all(parent).await;
+            }
+            res
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let ok = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            match send_res {
+                Ok(()) => {
+                    let msg = i18n::t(s.lang(), "Đã gửi thư mục", "Folder sent");
+                    s.show_toast(msg, false, cx);
+                    true
+                }
+                Err(e) => {
+                    s.show_toast(e, true, cx);
+                    false
+                }
+            }
+        });
+        if ok {
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store, cx).await;
+        }
+    })
+    .detach();
+}
+
+/// Mở hộp thoại "Gửi danh thiếp" cho hội thoại đang mở.
+pub fn open_send_card(store: Entity<AppStore>, cx: &mut App) {
+    let need_load_friends = store.update(cx, |s, cx| {
+        if !s.logged_in || s.active.is_none() || s.is_active_group_send_locked() {
+            return false;
+        }
+        s.close_popovers();
+        s.send_card_open = true;
+        let empty = s.friends.is_empty() && !s.friends_loading;
+        cx.notify();
+        empty
+    });
+    if need_load_friends {
+        crate::app::social_actions::load_contacts_now(store, cx);
+    }
+}
+
+/// Gửi danh thiếp của `contact_uid` vào hội thoại đang mở (tuỳ chọn kèm `phone`, chạy nền, báo kết quả bằng toast).
+pub fn send_contact_card_now(
+    store: Entity<AppStore>,
+    contact_uid: String,
+    phone: Option<String>,
+    cx: &mut App,
+) {
+    let (sess_gen, tid) = {
+        let s = store.read(cx);
+        match (s.logged_in, s.active.clone()) {
+            (true, Some(tid)) if !s.is_active_group_send_locked() => (s.session_gen, tid),
+            _ => return,
+        }
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let res = spawn_bg(async move {
+            api::send_contact_card(&tid_bg, &contact_uid, phone.as_deref()).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let sent = res.is_ok();
+        let valid = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            match res {
+                Ok(()) => {
+                    let msg = i18n::t(s.lang(), "Đã gửi danh thiếp", "Contact card sent");
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+            true
+        });
+        if valid && sent {
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store, cx).await;
+        }
+    })
+    .detach();
+}
+
 pub fn pick_image(store: Entity<AppStore>, cx: &mut App) {
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
     let lang = store.read(cx).lang();
     let title = i18n::t(
         lang,
@@ -2570,9 +3083,16 @@ pub fn send_quick_like(store: Entity<AppStore>, cx: &mut App) {
 
 /// Đọc ảnh hoặc danh sách tệp từ clipboard và đưa vào thanh đính kèm preview.
 pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut App) {
-    if store.read(cx).active.is_none() {
-        return;
-    }
+    let target_tid = {
+        let s = store.read(cx);
+        if s.is_active_group_send_locked() {
+            return;
+        }
+        let Some(tid) = s.active.clone() else {
+            return;
+        };
+        tid
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(read_clipboard_media)
@@ -2585,7 +3105,11 @@ pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut A
         .flatten();
         match res {
             Some(paths) if !paths.is_empty() => {
-                cx.update(|cx| queue_pending_files(store, paths, cx));
+                cx.update(|cx| {
+                    if store.read(cx).active.as_deref() == Some(target_tid.as_str()) {
+                        queue_pending_files(store, paths, cx);
+                    }
+                });
             }
             _ => {
                 if explicit {
@@ -2607,7 +3131,7 @@ pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut A
 pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
     let (sess_gen, tid_opt) = {
         let s = store.read(cx);
-        if !s.logged_in {
+        if !s.logged_in || s.is_active_group_send_locked() {
             return;
         }
         (s.session_gen, s.active.clone())
@@ -2640,44 +3164,122 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
         String::new()
     };
 
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let (sent, errors) = spawn_bg(async move {
-            let mut sent = 0usize;
-            let mut img_pos = 0usize;
-            let mut errors = Vec::new();
-            for path in paths {
-                let pg = if groupable_total > 1 && zalo_app::media::is_groupable_image_path(&path) {
-                    let meta = api::PhotoGroupMeta {
-                        group_layout_id: group_layout_id.clone(),
-                        id_in_group: img_pos,
-                        total_item_in_group: groupable_total,
-                    };
-                    img_pos += 1;
-                    Some(meta)
-                } else {
-                    None
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel_flag.clone();
+    let tid_bg = tid.clone();
+    let _worker = spawn_bg(async move {
+        let mut jobs: Vec<(String, Option<api::PhotoGroupMeta>)> = Vec::with_capacity(paths.len());
+        let mut img_pos = 0usize;
+        for path in paths {
+            let pg = if groupable_total > 1 && zalo_app::media::is_groupable_image_path(&path) {
+                let meta = api::PhotoGroupMeta {
+                    group_layout_id: group_layout_id.clone(),
+                    id_in_group: img_pos,
+                    total_item_in_group: groupable_total,
                 };
-                match api::send_file_with_options(&tid_bg, &path, "", pg.as_ref()).await {
-                    Ok(()) => sent += 1,
-                    Err(e) => errors.push(e),
+                img_pos += 1;
+                Some(meta)
+            } else {
+                None
+            };
+            jobs.push((path, pg));
+        }
+        // Tệp thường không thuộc album ảnh chạy song song tối đa 3 luồng để gửi nhiều tệp nhẹ gần như tức thì.
+        if groupable_total > 1 || jobs.len() <= 1 {
+            for (path, pg) in jobs {
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let res = api::send_file_with_options(&tid_bg, &path, "", pg.as_ref()).await;
+                let _ = done_tx.send(res);
+            }
+        } else {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (path, pg) in jobs {
+                let sem = sem.clone();
+                let tid_i = tid_bg.clone();
+                let tx_i = done_tx.clone();
+                let cancel_i = cancel_bg.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await;
+                    if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = api::send_file_with_options(&tid_i, &path, "", pg.as_ref()).await;
+                    let _ = tx_i.send(res);
+                }));
+            }
+            for h in handles {
+                if let Err(e) = h.await {
+                    let _ = done_tx.send(Err(format!("lỗi tác vụ gửi tệp: {e}")));
                 }
             }
-            (sent, errors)
-        })
-        .await
-        .unwrap_or((0, Vec::new()));
+        }
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut sent = 0usize;
+        let mut failed = 0usize;
+        let mut last_err = String::new();
+        while let Some(first) = done_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(more) = done_rx.try_recv() {
+                batch.push(more);
+            }
+            let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            let mut batch_ok = false;
+            for res in batch {
+                match res {
+                    Ok(()) => {
+                        sent += 1;
+                        batch_ok = true;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        last_err = err;
+                    }
+                }
+            }
+            if batch_ok {
+                reload_chat_async(store.clone(), tid.clone(), cx).await;
+                if total > 1 && sent + failed < total {
+                    store.update(cx, |s, cx| {
+                        let msg = if s.lang().is_en() {
+                            format!("Sending files ({sent}/{total})…")
+                        } else {
+                            format!("Đang gửi tệp ({sent}/{total})…")
+                        };
+                        s.show_toast(msg, false, cx);
+                    });
+                }
+            } else if !last_err.is_empty() {
+                let err_msg = last_err.clone();
+                store.update(cx, |s, cx| s.show_toast(err_msg, true, cx));
+            }
+        }
 
         let valid = store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
                 return false;
             }
-            for err in errors {
-                s.show_toast(err, true, cx);
-            }
-            if sent > 0 {
-                let lang = s.lang();
-                let msg = if sent == 1 {
+            let lang = s.lang();
+            if failed > 0 {
+                let msg = if sent == 0 {
+                    last_err
+                } else if lang.is_en() {
+                    format!("Sent {sent}/{total} files ({failed} failed): {last_err}")
+                } else {
+                    format!("Đã gửi {sent}/{total} tệp ({failed} lỗi): {last_err}")
+                };
+                s.show_toast(msg, true, cx);
+            } else if sent > 0 {
+                let msg = if sent == 1 && total == 1 {
                     i18n::t(lang, "Đã gửi tệp", "File sent").to_string()
                 } else if lang.is_en() {
                     format!("Sent {sent}/{total} files")
@@ -2689,7 +3291,7 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
             true
         });
         if valid && sent > 0 {
-            reload_chat_async(store, tid, cx).await;
+            load_threads_async(store, cx).await;
         }
     })
     .detach();
@@ -3498,27 +4100,59 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let ok = spawn_bg(async move {
+        let total = targets.len();
+        let (ok, last_err) = spawn_bg(async move {
             let mut ok = 0usize;
+            let mut last_err: Option<String> = None;
             for (mid, cid, owner) in targets {
-                if api::delete_for_me(&tid_bg, &mid, &cid, &owner)
-                    .await
-                    .is_ok()
-                {
-                    ok += 1;
+                match api::delete_for_me(&tid_bg, &mid, &cid, &owner).await {
+                    Ok(()) => ok += 1,
+                    Err(e) => last_err = Some(e),
                 }
             }
-            ok
+            (ok, last_err)
         })
         .await
-        .unwrap_or(0);
+        .unwrap_or_else(|e| (0, Some(e.to_string())));
         let valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
         });
-        if valid && ok > 0 {
+        if !valid {
+            return;
+        }
+        if ok > 0 {
+            let hidden_cache = spawn_bg(async move {
+                tokio::task::spawn_blocking(|| api::hidden_or_trashed_messages(500))
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                s.hidden_msgs_cache = hidden_cache;
+                let msg = if total > 1 {
+                    if s.lang().is_en() {
+                        format!("Deleted {ok}/{total} messages · Copies kept in Trash")
+                    } else {
+                        format!("Đã xóa {ok}/{total} tin nhắn · Đã lưu bản sao vào Thùng rác")
+                    }
+                } else if s.lang().is_en() {
+                    "Deleted for me · Copy kept in Trash".to_string()
+                } else {
+                    "Đã xóa ở phía tôi · Đã lưu bản sao vào Thùng rác".to_string()
+                };
+                s.show_toast(msg, ok < total, cx);
+            });
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
+        } else if let Some(e) = last_err {
+            store.update(cx, |s, cx| {
+                s.show_toast(e, true, cx);
+            });
         }
     })
     .detach();
@@ -3644,22 +4278,211 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         }
         if ok > 0 {
+            let hidden_cache = spawn_bg(async move {
+                tokio::task::spawn_blocking(|| api::hidden_or_trashed_messages(500))
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                s.hidden_msgs_cache = hidden_cache;
+                let msg = if total > 1 {
+                    if s.lang().is_en() {
+                        format!("Deleted {ok}/{total} items · Kept in Trash")
+                    } else {
+                        format!("Đã xóa {ok}/{total} mục · Đã lưu bản sao vào Thùng rác")
+                    }
+                } else if s.lang().is_en() {
+                    "Deleted for me · Copy kept in Trash".to_string()
+                } else {
+                    "Đã xóa ở phía tôi · Đã lưu bản sao vào Thùng rác".to_string()
+                };
+                s.show_toast(msg, ok < total, cx);
+            });
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store.clone(), cx).await;
-            if total > 1 {
-                store.update(cx, |s, cx| {
-                    let msg = if s.lang().is_en() {
-                        format!("Deleted {ok}/{total} items")
-                    } else {
-                        format!("Đã xóa {ok}/{total} mục")
-                    };
-                    s.show_toast(msg, ok < total, cx);
-                });
-            }
         } else if let Some(e) = last_err {
             store.update(cx, |s, cx| {
                 s.show_toast(e, true, cx);
             });
+        }
+    })
+    .detach();
+}
+
+/// Mở hộp thoại Chuyển tiếp cho 1 mục Ảnh/Video/Tệp/Link từ Info Panel hoặc Lightbox:
+/// ưu tiên dùng thẳng chỉ số `s.messages` nếu tin đang nằm trong RAM, nếu không thì dùng
+/// `s.forward_media` (tra cứu tin gốc từ SQLite theo `msg_id`/`cli_id`).
+#[allow(clippy::too_many_arguments)]
+pub fn open_forward_for_media_item(
+    store: Entity<AppStore>,
+    thread_id: String,
+    msg_id: String,
+    cli_id: String,
+    url: String,
+    title: String,
+    is_link: bool,
+    from_lightbox: bool,
+    cx: &mut App,
+) {
+    store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return;
+        }
+        let eff_tid = if !thread_id.trim().is_empty() {
+            thread_id.trim().to_string()
+        } else {
+            s.active.clone().unwrap_or_default()
+        };
+        let mid = msg_id.trim();
+        let cid = cli_id.trim();
+        let clean_url = url.trim();
+        if from_lightbox {
+            s.lightbox = None;
+        }
+        s.side_ctx = None;
+        let mem_idx = if s.active.as_deref() == Some(eff_tid.as_str()) {
+            s.messages.iter().position(|m| {
+                (!mid.is_empty() && m.id == mid)
+                    || (!cid.is_empty() && m.cli_id == cid)
+                    || (!clean_url.is_empty()
+                        && m.attachment.as_ref().is_some_and(|a| {
+                            a.url == clean_url || a.href == clean_url || a.thumb == clean_url
+                        }))
+            })
+        } else {
+            None
+        };
+        s.forward_batch = None;
+        s.forward_search.clear();
+        if let Some(idx) = mem_idx {
+            s.forward_media = None;
+            s.forward_for = Some(idx);
+        } else {
+            s.forward_for = None;
+            s.forward_media = Some(crate::app::ForwardMediaTarget {
+                thread_id: eff_tid,
+                msg_id: mid.to_string(),
+                cli_id: cid.to_string(),
+                url: clean_url.to_string(),
+                title: title.trim().to_string(),
+                is_link,
+            });
+        }
+        cx.notify();
+    });
+}
+
+/// Thực hiện chuyển tiếp mục Ảnh/Video/Tệp/Link (từ Info Panel / Lightbox) tới danh sách đích.
+pub fn forward_media_now(
+    store: Entity<AppStore>,
+    media: crate::app::ForwardMediaTarget,
+    targets: Vec<String>,
+    note: String,
+    cx: &mut App,
+) {
+    let targets: Vec<String> = targets
+        .into_iter()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    store.update(cx, |s, cx| {
+        s.forward_media = None;
+        s.forward_for = None;
+        s.forward_batch = None;
+        s.forward_search.clear();
+        cx.notify();
+    });
+    let count = targets.len();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let note_clean = note.trim().to_string();
+        let targets_bg = targets.clone();
+        let media_bg = media.clone();
+        let res = spawn_bg(async move {
+            let fwd_res = if !media_bg.thread_id.is_empty()
+                && (!media_bg.msg_id.is_empty() || !media_bg.cli_id.is_empty())
+            {
+                api::forward_msg_by_id(
+                    &media_bg.thread_id,
+                    &media_bg.msg_id,
+                    &media_bg.cli_id,
+                    &targets_bg,
+                )
+                .await
+            } else {
+                Err("không có mã tin nhắn gốc".to_string())
+            };
+            if let Err(e) = fwd_res {
+                if media_bg.url.is_empty() {
+                    return Err(e);
+                }
+                let mut ok_any = 0usize;
+                let mut last_err = e;
+                for dest in &targets_bg {
+                    let step = if media_bg.is_link {
+                        api::send_text(dest, &media_bg.url).await.map(|_| ())
+                    } else {
+                        api::save_media_to_cloud(dest, &media_bg.url, &media_bg.title)
+                            .await
+                            .map(|_| ())
+                    };
+                    match step {
+                        Ok(()) => ok_any += 1,
+                        Err(err) => last_err = err,
+                    }
+                }
+                if ok_any == 0 {
+                    return Err(last_err);
+                }
+            }
+            if !note_clean.is_empty() {
+                for dest in &targets_bg {
+                    let _ = api::send_text(dest, &note_clean).await;
+                }
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !valid {
+            return;
+        }
+        match res {
+            Ok(()) => {
+                store.update(cx, |s, cx| {
+                    let msg = if s.lang().is_en() {
+                        format!("Forwarded to {count} conversation(s)")
+                    } else {
+                        format!("Đã chuyển tiếp tới {count} hội thoại")
+                    };
+                    s.show_toast(msg, false, cx);
+                });
+                load_threads_async(store, cx).await;
+            }
+            Err(e) => {
+                store.update(cx, |s, cx| {
+                    s.show_toast(e, true, cx);
+                });
+            }
         }
     })
     .detach();
@@ -4492,9 +5315,9 @@ pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem, cx: &mut App) {
-    let (logged_in, sess_gen) = {
+    let (logged_in, sess_gen, chat_seq_snap) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen)
+        (s.logged_in, s.session_gen, s.chat_seq)
     };
     if !logged_in {
         return;
@@ -4503,14 +5326,14 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
         let tid = item.thread_id.clone();
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
-                if item.trashed {
+                let updated = if item.trashed {
                     api::set_message_trashed(
                         &item.thread_id,
                         &item.msg_id,
                         &item.cli_id,
                         item.ts,
                         false,
-                    )?;
+                    )?
                 } else {
                     api::set_message_hidden(
                         &item.thread_id,
@@ -4518,7 +5341,10 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
                         &item.cli_id,
                         item.ts,
                         false,
-                    )?;
+                    )?
+                };
+                if updated == 0 {
+                    return Err("Không tìm thấy tin nhắn cục bộ để khôi phục".to_string());
                 }
                 let cache = api::hidden_or_trashed_messages(500);
                 let fresh = api::history_local_fresh(&item.thread_id).ok();
@@ -4537,16 +5363,115 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
             match res {
                 Ok((cache, fresh)) => {
                     s.hidden_msgs_cache = cache;
-                    if s.active.as_deref() == Some(tid.as_str()) && !s.has_newer {
-                        if let Some(mut list) = fresh {
-                            dedupe_messages(&mut list);
-                            s.messages = list;
-                            api::update_thread_msg_cache(&tid, &s.messages);
+                    if s.active.as_deref() == Some(tid.as_str())
+                        && s.chat_seq == chat_seq_snap
+                        && !s.has_newer
+                    {
+                        if let Some(list) = fresh {
+                            apply_loaded_messages(s, &tid, list, false, cx);
                         }
                     } else {
                         api::invalidate_thread_msg_cache(&tid);
                     }
                     let msg = i18n::t(s.lang(), "Đã khôi phục tin nhắn", "Message restored");
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+        });
+    })
+    .detach();
+}
+
+/// Xoá hẳn một tin nhắn đang nằm trong Thùng rác (xoá vĩnh viễn khỏi SQLite + ghi tombstone).
+pub fn permanently_delete_trashed_msg_now(
+    store: Entity<AppStore>,
+    item: api::HiddenMsgItem,
+    cx: &mut App,
+) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                let removed = api::permanently_delete_trashed_message(
+                    &item.thread_id,
+                    &item.msg_id,
+                    &item.cli_id,
+                    item.ts,
+                )?;
+                let cache = api::hidden_or_trashed_messages(500);
+                Ok::<_, String>((removed, cache))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok((removed, cache)) => {
+                    s.hidden_msgs_cache = cache;
+                    let msg = if removed > 0 {
+                        i18n::t(s.lang(), "Đã xóa vĩnh viễn tin nhắn", "Message permanently deleted")
+                    } else {
+                        i18n::t(s.lang(), "Tin nhắn không còn trong Thùng rác", "Message is no longer in Trash")
+                    };
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+        });
+    })
+    .detach();
+}
+
+/// Dọn sạch toàn bộ tin nhắn đang ở Thùng rác (`trashed = 1`), giữ nguyên các tin nhắn ẩn (`hidden = 1`).
+pub fn clear_all_trashed_msgs_now(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                let removed = api::clear_all_trashed_messages()?;
+                let cache = api::hidden_or_trashed_messages(500);
+                Ok::<_, String>((removed, cache))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok((removed, cache)) => {
+                    s.hidden_msgs_cache = cache;
+                    let msg = if removed == 0 {
+                        i18n::t(s.lang(), "Thùng rác hiện đang trống", "Trash is already empty")
+                            .to_string()
+                    } else if s.lang().is_en() {
+                        format!("Permanently cleared {removed} trashed messages")
+                    } else {
+                        format!("Đã dọn sạch {removed} tin trong Thùng rác")
+                    };
                     s.show_toast(msg, false, cx);
                 }
                 Err(e) => s.show_toast(e, true, cx),
@@ -5310,6 +6235,9 @@ pub fn copy_text(store: Entity<AppStore>, text: String, cx: &mut App) {
 
 pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
+        if s.is_active_group_send_locked() {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         if m.text.trim().is_empty() && m.attachment.is_none() && m.sticker.is_none() {
             return;
@@ -5839,6 +6767,166 @@ pub fn open_or_download_file(
     .detach();
 }
 
+/// Mở tin nhắn thư mục Zalo PC (`fType = 2`):
+/// - Nếu đã có thư mục trên máy (thư mục gốc do máy mình gửi, hoặc đã giải nén trước đó) → mở thẳng trình quản lý tệp.
+/// - Nếu chưa có → tải `.zip`, tự giải nén sạch vào thư mục tải xuống mặc định, lưu đường dẫn thư mục rồi mở ngay.
+pub fn open_or_download_folder(
+    store: Entity<AppStore>,
+    url: String,
+    name: String,
+    known_local: String,
+    cx: &mut App,
+) {
+    static DL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let known = known_local.trim().to_string();
+    let url = url.trim().to_string();
+    let existing_cached = if !url.is_empty() {
+        store.read(cx).saved_files.get(&url).cloned().unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if url.is_empty() && known.is_empty() {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Tin nhắn không có link để tải thư mục",
+                "Message has no link to download folder",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    }
+
+    let (started, sess_gen, active_tid) = store.update(cx, |s, cx| {
+        if !s.logged_in || (!url.is_empty() && s.downloading_files.contains(&url)) {
+            return (false, 0, String::new());
+        }
+        if !url.is_empty() {
+            s.downloading_files.insert(url.clone());
+        }
+        let tid = s.active.clone().unwrap_or_default();
+        cx.notify();
+        (true, s.session_gen, tid)
+    });
+    if !started {
+        return;
+    }
+
+    let name_clean = if name.trim().is_empty() {
+        file_name_hint("file", "", &url)
+    } else {
+        name.trim().to_string()
+    };
+    let folder_display = crate::app::folder_zip::safe_folder_display_name(&name_clean);
+    let seq = DL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let url_bg = url.clone();
+        let name_bg = name_clean.clone();
+        let folder_bg = folder_display.clone();
+        let tid_bg = active_tid.clone();
+        let known_bg = known.clone();
+        let existing_bg = existing_cached.clone();
+        let res = spawn_bg(async move {
+            // 1) Kiểm tra đường dẫn sẵn có trên máy ở luồng blocking (tuyệt đối không chặn UI).
+            let local_hit = tokio::task::spawn_blocking(move || {
+                if !known_bg.is_empty() && Path::new(&known_bg).is_dir() {
+                    return Some(known_bg);
+                }
+                if !existing_bg.is_empty() && Path::new(&existing_bg).is_dir() {
+                    return Some(existing_bg);
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(local) = local_hit {
+                return Ok((local, true));
+            }
+            if url_bg.is_empty() {
+                return Err("Thư mục cục bộ không còn tồn tại".to_string());
+            }
+            if let Some(local) = api::lookup_saved_file(&name_bg, &url_bg).await {
+                let local_chk = local.clone();
+                let is_dir = tokio::task::spawn_blocking(move || {
+                    !local_chk.is_empty() && Path::new(&local_chk).is_dir()
+                })
+                .await
+                .unwrap_or(false);
+                if is_dir {
+                    return Ok((local, true));
+                }
+            }
+            // 2) Tải file `.zip` tạm về `paste/folder-dl-*`, giải nén vào thư mục tải xuống, rồi xoá zip tạm.
+            let tmp_dir = api::paste_dir().join(format!("folder-dl-{}-{seq}", now_ms()));
+            let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+            let zip_tmp = tmp_dir.join(format!("{folder_bg}.zip"));
+            let dl_res = api::export_media_to_path(&tid_bg, &url_bg, &zip_tmp).await;
+            if let Err(e) = dl_res {
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return Err(e);
+            }
+            let zip_size = tokio::fs::metadata(&zip_tmp)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let zip_for_extract = zip_tmp.clone();
+            let folder_for_extract = folder_bg.clone();
+            let extracted = tokio::task::spawn_blocking(move || {
+                let download_root = crate::system::window_state::effective_download_dir();
+                crate::app::folder_zip::extract_folder_zip(
+                    &zip_for_extract,
+                    &download_root,
+                    &folder_for_extract,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+
+            let dir_path = extracted?;
+            let dir_for_reg = dir_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                api::register_local_folder(&tid_bg, &url_bg, &folder_bg, &dir_for_reg, zip_size);
+            })
+            .await;
+            Ok::<_, String>((dir_path.to_string_lossy().into_owned(), false))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        store.update(cx, |s, cx| {
+            if !url.is_empty() {
+                s.downloading_files.remove(&url);
+            }
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok((dir_path, from_cache)) => {
+                    if !url.is_empty() {
+                        s.saved_files.insert(url, dir_path.clone());
+                    }
+                    open_local(&dir_path);
+                    if !from_cache {
+                        let prefix = i18n::t(s.lang(), "Đã giải nén thư mục", "Extracted folder");
+                        s.show_toast(format!("{prefix}: {folder_display}"), false, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                Err(e) => {
+                    s.show_toast(e, true, cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
 pub fn view_outside(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
     open_or_download_file(store, url, name, String::new(), true, cx);
 }
@@ -6301,5 +7389,115 @@ mod mention_tests {
         assert_eq!(arr[1]["uid"], "222");
         assert_eq!(arr[1]["type"], 0);
         assert_eq!(arr[1]["len"], "@Nguyễn Toàn".encode_utf16().count());
+    }
+
+    #[test]
+    fn keeps_active_stranger_dm_placeholder_when_threads_refresh() {
+        use super::reconcile_active_after_threads_refresh;
+        use crate::api::Thread;
+        use std::collections::HashMap;
+
+        let stranger = Thread {
+            id: "stranger_99".into(),
+            name: "Nguyễn Văn A".into(),
+            avatar: "https://example.com/a.jpg".into(),
+            derived: true,
+            ..Default::default()
+        };
+        let mut prev_by_id = HashMap::new();
+        prev_by_id.insert(stranger.id.clone(), stranger.clone());
+
+        let mut refreshed = vec![Thread {
+            id: "grp_1".into(),
+            name: "Nhóm".into(),
+            group: true,
+            ..Default::default()
+        }];
+
+        let clear = reconcile_active_after_threads_refresh(
+            Some("stranger_99"),
+            &prev_by_id,
+            &mut refreshed,
+        );
+        assert!(!clear);
+        assert!(refreshed.iter().any(|t| t.id == "stranger_99" && t.name == "Nguyễn Văn A"));
+    }
+
+    #[test]
+    fn keeps_brand_new_active_dm_absent_from_prev_and_refreshed() {
+        use super::reconcile_active_after_threads_refresh;
+        use std::collections::HashMap;
+
+        let prev_by_id = HashMap::new();
+        let mut refreshed = Vec::new();
+        let clear = reconcile_active_after_threads_refresh(
+            Some("new_uid_1"),
+            &prev_by_id,
+            &mut refreshed,
+        );
+        assert!(!clear);
+    }
+
+    #[test]
+    fn clears_active_when_existing_group_disappears() {
+        use super::reconcile_active_after_threads_refresh;
+        use crate::api::Thread;
+        use std::collections::HashMap;
+
+        let grp = Thread {
+            id: "grp_gone".into(),
+            name: "Nhóm cũ".into(),
+            group: true,
+            derived: false,
+            ..Default::default()
+        };
+        let mut prev_by_id = HashMap::new();
+        prev_by_id.insert(grp.id.clone(), grp);
+
+        let mut refreshed = Vec::new();
+        let clear = reconcile_active_after_threads_refresh(
+            Some("grp_gone"),
+            &prev_by_id,
+            &mut refreshed,
+        );
+        assert!(clear);
+        assert!(refreshed.is_empty());
+    }
+
+    #[test]
+    fn direct_thread_placeholder_uses_vcard_hint_and_patches_numeric_fallback() {
+        use super::ensure_direct_thread_placeholder;
+        use crate::app::AppStore;
+
+        let mut store = AppStore::new();
+        let uid = "4403159042414271031";
+        ensure_direct_thread_placeholder(
+            &mut store,
+            uid,
+            Some("Tấn Đạt Premium Ai"),
+            Some("https://example.com/dat.jpg"),
+        );
+        let t = store.threads.iter().find(|t| t.id == uid).expect("placeholder");
+        assert_eq!(t.name, "Tấn Đạt Premium Ai");
+        assert_eq!(t.avatar, "https://example.com/dat.jpg");
+        assert!(t.derived);
+
+        // Nếu thread đã tồn tại nhưng chỉ có tên fallback là UID số và chưa có avatar → vẫn patch sạch.
+        store.threads.clear();
+        store.threads.push(crate::api::Thread {
+            id: uid.into(),
+            name: uid.into(),
+            avatar: String::new(),
+            ..Default::default()
+        });
+        ensure_direct_thread_placeholder(
+            &mut store,
+            uid,
+            Some("Tấn Đạt Premium Ai"),
+            Some("https://example.com/dat.jpg"),
+        );
+        let t2 = store.threads.iter().find(|t| t.id == uid).expect("patched");
+        assert_eq!(t2.name, "Tấn Đạt Premium Ai");
+        assert_eq!(t2.avatar, "https://example.com/dat.jpg");
     }
 }

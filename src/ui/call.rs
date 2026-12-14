@@ -1158,6 +1158,7 @@ pub struct GroupCallPickModalView {
     video_mode: bool,
     was_open: bool,
     auto_selected_gid: String,
+    last_search_query: String,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
 }
@@ -1175,6 +1176,7 @@ impl GroupCallPickModalView {
                 this.was_open = false;
                 this.auto_selected_gid.clear();
                 this.selected.clear();
+                this.last_search_query.clear();
             }
             cx.notify();
         }));
@@ -1183,6 +1185,13 @@ impl GroupCallPickModalView {
                 cx.notify();
             }),
         );
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
@@ -1191,6 +1200,7 @@ impl GroupCallPickModalView {
             video_mode: true,
             was_open: false,
             auto_selected_gid: String::new(),
+            last_search_query: String::new(),
             last_lang: lang,
             _subscriptions: subs,
         }
@@ -1245,10 +1255,10 @@ impl Render for GroupCallPickModalView {
         }
 
         let pal = palette(&theme);
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
+        let q = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let filtered: Vec<_> = members
             .into_iter()
-            .filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q))
+            .filter(|m| q.is_empty() || crate::ui::sidebar::fold_vi_search(&m.name).contains(&q))
             .collect();
 
         let title = if info.name.is_empty() {
@@ -1555,6 +1565,7 @@ pub struct GroupCallInviteModalView {
     search_input: Entity<InputState>,
     selected: HashSet<String>,
     was_open: bool,
+    last_search_query: String,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
 }
@@ -1571,6 +1582,7 @@ impl GroupCallInviteModalView {
             if !store.read(cx).group_call_invite_open {
                 this.was_open = false;
                 this.selected.clear();
+                this.last_search_query.clear();
             }
             cx.notify();
         }));
@@ -1579,12 +1591,20 @@ impl GroupCallInviteModalView {
                 cx.notify();
             }),
         );
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
             search_input,
             selected: HashSet::new(),
             was_open: false,
+            last_search_query: String::new(),
             last_lang: lang,
             _subscriptions: subs,
         }
@@ -1629,11 +1649,11 @@ impl Render for GroupCallInviteModalView {
         }
 
         let pal = palette(&theme);
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
+        let q = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let options: Vec<_> = members
             .into_iter()
             .filter(|m| !in_call.contains(&m.uid) && !in_call.contains(&m.global))
-            .filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q))
+            .filter(|m| q.is_empty() || crate::ui::sidebar::fold_vi_search(&m.name).contains(&q))
             .collect();
 
         let st_close_bg = self.store.clone();
