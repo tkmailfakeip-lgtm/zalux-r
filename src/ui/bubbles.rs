@@ -1882,7 +1882,28 @@ pub fn render_message_row(
                         .child(time_str),
                 );
             }
-            if *mine {
+            if *mine && msg.failed && msg.retry_text.is_some() && !select_mode && !is_masked_hidden
+            {
+                let retry_store = store.clone();
+                let id = msg.id.clone();
+                footer = footer.child(
+                    div()
+                        .id(("retry-text", *idx))
+                        .cursor_pointer()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(hexa(0xf05d67, 0.16))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.danger)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            chat_actions::retry_text(retry_store.clone(), &id, cx);
+                        })
+                        .child(t(lang, "Thử lại", "Retry")),
+                );
+            } else if *mine {
                 footer = footer.child(render_tick(&msg, *idx, pal, lang));
             }
 
@@ -2018,14 +2039,7 @@ pub fn render_message_row(
             let msg_idx = *idx;
             bubble_box = bubble_box.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
-                st_ctx.update(cx, |s, cx| {
-                    s.close_popovers();
-                    s.msg_menu = Some((msg_idx, x, y));
-                    s.menu_more = false;
-                    cx.notify();
-                });
+                open_bubble_menu(&st_ctx, msg_idx, ev, cx);
             });
 
             if !is_masked_hidden {
@@ -2065,6 +2079,21 @@ pub fn render_message_row(
             // Thanh hành động khi rê chuột (Reply, Forward, Quick React, Download album nếu là cụm media, More ⋯)
             let can_show_toolbar = !select_mode && !is_recalled;
             let album_count = if is_photo_album { run.len() } else { 0 };
+            let album_all_saved = album_count > 1 && {
+                let s = store.read(cx);
+                run.iter().all(|&k| {
+                    s.messages
+                        .get(k)
+                        .and_then(crate::ui::menu::media_menu_of)
+                        .is_some_and(|mm| {
+                            mm.savable
+                                && !mm.url.trim().is_empty()
+                                && s.saved_files
+                                    .get(&mm.url)
+                                    .is_some_and(|p| !p.trim().is_empty())
+                        })
+                })
+            };
             let hover_toolbar_w = if album_count > 1 {
                 if is_narrow_chat { 122.0 } else { 138.0 }
             } else if is_narrow_chat {
@@ -2077,6 +2106,7 @@ pub fn render_message_row(
                     store,
                     msg_idx,
                     album_count,
+                    album_all_saved,
                     is_narrow_chat,
                     lang,
                     pal,
@@ -2444,6 +2474,7 @@ fn render_hover_toolbar(
     store: &Entity<AppStore>,
     idx: usize,
     album_count: usize,
+    album_all_saved: bool,
     compact: bool,
     lang: Lang,
     pal: Palette,
@@ -2454,6 +2485,7 @@ fn render_hover_toolbar(
     let st_dl = store.clone();
     let st_more = store.clone();
     let st_hov = store.clone();
+    let st_hov_btn = store.clone();
     let btn_sz = if compact { 22.0 } else { 24.0 };
     let ico_sz = if compact { 12.5 } else { 13.5 };
 
@@ -2462,6 +2494,7 @@ fn render_hover_toolbar(
                     kind: IconKind,
                     on_click: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>| {
         let hover_bg = pal.surface3;
+        let st_btn = st_hov_btn.clone();
         div()
             .id(ElementId::Name(SharedString::from(id)))
             .size(px(btn_sz))
@@ -2472,6 +2505,13 @@ fn render_hover_toolbar(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+            // Giữ hover hàng khi di chuột trong toolbar (tránh timer 180ms tắt toolbar
+            // ngẫu nhiên khi pointer đi qua con/button).
+            .on_hover(move |hovered, _, cx| {
+                if *hovered {
+                    set_msg_hover(&st_btn, idx, true, cx);
+                }
+            })
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 cx.stop_propagation();
                 on_click(ev, window, cx);
@@ -2493,7 +2533,9 @@ fn render_hover_toolbar(
         .border_color(pal.border)
         .shadow_sm()
         .on_hover(move |hovered, _, cx| {
-            set_msg_hover(&st_hov, idx, *hovered, cx);
+            if *hovered {
+                set_msg_hover(&st_hov, idx, true, cx);
+            }
         })
         .child(tool_btn(
             format!("tb-reply-{idx}"),
@@ -2535,6 +2577,7 @@ fn render_hover_toolbar(
             }),
         ))
         .when(album_count > 1, |el| {
+            let _ = album_all_saved;
             el.child(tool_btn(
                 format!("tb-dl-{idx}"),
                 t(lang, "Tải tất cả ảnh…", "Download all…"),
@@ -2874,7 +2917,7 @@ fn render_bubble_body(
         let photos: Vec<(usize, api::Message)> = {
             let s = store.read(cx);
             run.iter()
-                .filter_map(|&k| s.messages.get(k).cloned().map(|m| (k, m)))
+                .filter_map(|&k| s.messages.get(k).cloned().map(|msg| (k, msg)))
                 .collect()
         };
         if photos.len() > 1 {
@@ -3599,6 +3642,17 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
     }
 }
 
+fn open_bubble_menu(store: &Entity<AppStore>, msg_idx: usize, ev: &gpui::MouseDownEvent, cx: &mut App) {
+    let x = f32::from(ev.position.x) as f64;
+    let y = f32::from(ev.position.y) as f64;
+    store.update(cx, |s, cx| {
+        s.close_popovers();
+        s.msg_menu = Some((msg_idx, x, y));
+        s.menu_more = false;
+        cx.notify();
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_photo_album(
     store: &Entity<AppStore>,
@@ -3644,8 +3698,7 @@ fn render_photo_album(
             .items_center()
             .gap(px(GAP));
 
-        for (ci, (tile_msg_idx, pm)) in photos[cursor..end].iter().enumerate() {
-            let tile_msg_idx = *tile_msg_idx;
+        for (ci, (tile_idx, pm)) in photos[cursor..end].iter().enumerate() {
             let pi = cursor + ci;
             let tile_w = if ci + 1 == actual_cols {
                 (total_w - total_gap - used_w).max(base_w)
@@ -3725,7 +3778,8 @@ fn render_photo_album(
                     .into_any_element()
             };
 
-            let st_tile_rctx = store.clone();
+            let tile_idx = *tile_idx;
+            let menu_store = store.clone();
             let mut tile = div()
                 .id(ElementId::Name(SharedString::from(format!("alb-{seed:x}"))))
                 .relative()
@@ -3739,14 +3793,7 @@ fn render_photo_album(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                     cx.stop_propagation();
-                    let x = f32::from(ev.position.x) as f64;
-                    let y = f32::from(ev.position.y) as f64;
-                    st_tile_rctx.update(cx, |s, cx| {
-                        s.close_popovers();
-                        s.msg_menu = Some((tile_msg_idx, x, y));
-                        s.menu_more = false;
-                        cx.notify();
-                    });
+                    open_bubble_menu(&menu_store, tile_idx, ev, cx);
                 })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -6698,12 +6745,19 @@ fn render_rtf_document(
         h.finish()
     };
 
-    let mut ord_counter = 0usize;
+    // Đánh số numbered list THEO DEPTH (indent/16): tăng counter ở level hiện tại,
+    // reset các counter level sâu hơn khi xuống dòng mới — nested numbered list
+    // đánh `1,2` + `1,2` như Zalo native thay vì tuyến tính 1,2,3,4.
+    let mut ord_counters: std::collections::HashMap<u16, usize> =
+        std::collections::HashMap::new();
     for (line_idx, line) in doc.lines.iter().enumerate() {
         if line.list == zalo_app::rtf::RtfListKind::Ordered {
-            ord_counter += 1;
+            let level = line.indent / 16;
+            let entry = ord_counters.entry(level).or_insert(0);
+            *entry += 1;
+            ord_counters.retain(|&k, _| k <= level);
         } else {
-            ord_counter = 0;
+            ord_counters.clear();
         }
 
         if line.runs.is_empty() {
@@ -6737,7 +6791,13 @@ fn render_rtf_document(
                         .text_size(px(base_font_px))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.accent_fg)
-                        .child(format!("{ord_counter}.")),
+                        .child(format!(
+                            "{}.",
+                            ord_counters
+                                .get(&(line.indent / 16))
+                                .copied()
+                                .unwrap_or(0)
+                        )),
                 );
             }
             zalo_app::rtf::RtfListKind::None => {}

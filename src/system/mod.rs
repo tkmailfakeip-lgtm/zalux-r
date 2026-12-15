@@ -3,6 +3,7 @@
 //! lưu trữ hình học cửa sổ cho giao diện GPUI thuần Rust.
 
 pub mod appicon;
+pub mod auth;
 pub mod dock_badge;
 pub mod notification;
 pub mod single_instance;
@@ -150,6 +151,10 @@ pub struct StartupWindowPlan {
     pub bg_rgba: (u8, u8, u8, u8),
 }
 
+pub fn should_start_hidden(start_minimized: bool, has_session: bool, tray_available: bool) -> bool {
+    start_minimized && has_session && tray_available
+}
+
 pub fn startup_window_plan() -> StartupWindowPlan {
     let dir = window_state::shell_data_dir();
     let has_saved_session = std::fs::read_to_string(dir.join("session.json"))
@@ -243,6 +248,16 @@ pub fn window_focused() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_start_requires_opt_in_session_and_tray() {
+        for flags in 0..8 {
+            assert_eq!(
+                should_start_hidden(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0),
+                flags == 7
+            );
+        }
+    }
 
     #[test]
     fn startup_grace_only_when_boot_noted() {

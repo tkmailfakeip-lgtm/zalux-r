@@ -193,6 +193,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             let maint_gen = api::current_session_gen();
             // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ.
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
+            chat_actions::hydrate_saved_files_async(store.clone(), cx).await;
             cx.update(|cx| {
                 if store.read(cx).logged_in {
                     load_emoji(store.clone(), cx);
@@ -844,20 +845,18 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                     .into();
                 }
             }
-            "scanned" => {
-                s.qr_msg = i18n::t(
-                    lang,
-                    "Đã quét, xác nhận trên điện thoại",
-                    "Scanned — confirm on your phone",
-                )
-                .into();
-            }
-            "confirmed" => {
-                s.qr_msg = i18n::t(
-                    lang,
-                    "Đã xác nhận, đang đăng nhập…",
-                    "Confirmed, logging in…",
-                )
+            "scanned" | "confirmed" => {
+                // Có tiến trình thật từ người dùng -> xoá bộ đếm tự lấy lại mã (#79).
+                s.qr_auto_retries = 0;
+                s.qr_msg = if state == "scanned" {
+                    i18n::t(
+                        lang,
+                        "Đã quét, xác nhận trên điện thoại",
+                        "Scanned — confirm on your phone",
+                    )
+                } else {
+                    i18n::t(lang, "Đã xác nhận, đang đăng nhập…", "Confirmed, logging in…")
+                }
                 .into();
             }
             "expired" => {
@@ -865,13 +864,25 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 s.qr_name.clear();
                 s.qr_avatar.clear();
                 s.qr_busy = false;
-                s.qr_msg = i18n::t(
-                    lang,
-                    "Mã QR đã hết hạn, đang lấy mã mới…",
-                    "QR code expired, fetching a new one…",
-                )
-                .into();
-                retry = true;
+                if s.qr_auto_retries < 3 {
+                    s.qr_auto_retries = s.qr_auto_retries.saturating_add(1);
+                    s.qr_msg = i18n::t(
+                        lang,
+                        "Mã QR đã hết hạn, đang lấy mã mới…",
+                        "QR code expired, fetching a new one…",
+                    )
+                    .into();
+                    retry = true;
+                } else {
+                    // Dừng vòng tự động để không "refresh" mãi (#79): trả quyền chủ động về người dùng.
+                    s.qr_err = true;
+                    s.qr_msg = i18n::t(
+                        lang,
+                        "Mã QR liên tục hết hạn. Bấm “Lấy mã mới” để thử lại.",
+                        "The QR code keeps expiring. Press “New code” to retry.",
+                    )
+                    .into();
+                }
             }
             "cancelled" => {
                 s.qr_image = None;
@@ -994,6 +1005,11 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     load_emoji(store.clone(), cx);
     load_me(store.clone(), cx);
     chat_actions::load_threads(store.clone(), cx);
+    let store_saved = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        chat_actions::hydrate_saved_files_async(store_saved, cx).await;
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,6 +1177,9 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
+        if store.read(cx).app_lock.locked() {
+            return;
+        }
         system::notification::notify_incoming_call(cid, caller, video, false);
     }
 
@@ -1441,6 +1460,9 @@ fn handle_group_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
+        if store.read(cx).app_lock.locked() {
+            return;
+        }
         system::notification::notify_incoming_call(cid, caller, video, true);
     }
 }
@@ -1594,6 +1616,9 @@ fn handle_post_sync_or_reconnect(
             return;
         }
         load_threads_async(store_s.clone(), cx).await;
+        if store_s.read_with(cx, |s, _| s.app_lock.locked()) {
+            return;
+        }
         let active_tid = store_s.read_with(cx, |s, _| {
             (s.logged_in && s.session_gen == sess_gen)
                 .then(|| s.active.clone())
@@ -1718,7 +1743,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
     if !matches!(kind, "typing" | "typing_stop" | "presence") {
         api::invalidate_thread_msg_cache(&tid);
     }
-    let active = store.read(cx).active.as_deref() == Some(tid.as_str());
+    let active = store.read(cx).active.as_deref() == Some(tid.as_str())
+        && !store.read(cx).app_lock.locked();
 
     match kind {
         "message" => {
@@ -1739,18 +1765,33 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            if !m.mine {
-                let found_thread = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| (t.name.clone(), t.muted, t.group));
+            if !m.mine && !store.read(cx).app_lock.locked() {
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let sender = m.sender.clone();
+                let (found_thread, sender) = {
+                    let s = store.read(cx);
+                    let ft = s.threads.iter().find(|t| t.id == tid).map(|t| {
+                        let display_tname = if !t.group && !t.alias.trim().is_empty() {
+                            t.alias.trim().to_string()
+                        } else {
+                            t.name.clone()
+                        };
+                        (display_tname, t.muted, t.group)
+                    });
+                    let is_group = ft.as_ref().map(|(_, _, g)| *g).unwrap_or(false)
+                        || payload_is_group;
+                    let resolved_sender = resolve_notification_sender_name(
+                        &s.threads,
+                        &s.friends,
+                        &tid,
+                        &m.sender_uid,
+                        &m.sender,
+                        is_group,
+                    );
+                    (ft, resolved_sender)
+                };
                 let preview = api::preview_text(&m);
                 let tid_noti = tid.clone();
                 match found_thread {
@@ -1802,9 +1843,12 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let is_call_msg = m.kind == "chat.recommended"
                         || m.attachment.as_ref().is_some_and(|a| a.kind == "call");
                     let dup_idx = s.messages.iter().position(|x| {
+                        if crate::app::chat_actions::distinct_local_sends(x, &m) {
+                            return false;
+                        }
                         (!m.id.is_empty() && !x.id.is_empty() && x.id == m.id)
                             || (!m.cli_id.is_empty()
-                                && !x.cli_id.is_empty()
+                                && x.mine == m.mine
                                 && x.cli_id == m.cli_id)
                             || (x.ts == m.ts
                                 && x.kind == m.kind
@@ -2074,7 +2118,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         }
         "clear_unread" => {
             store.update(cx, |s, cx| {
-                let mut changed = false;
+                let mut changed = s.unread_mentions.remove(&tid);
                 for th in s.threads.iter_mut() {
                     if th.id == tid && th.unread > 0 {
                         th.unread = 0;
@@ -2528,9 +2572,21 @@ pub fn update_thread_from_message(
     let (found, is_latest) = store.update(cx, |s, cx| {
         let mut found = false;
         let mut is_latest = false;
+        let mut is_group_thread = false;
+        let my_uid = if !s.me.uid.is_empty() {
+            s.me.uid.clone()
+        } else {
+            s.my_uid.clone()
+        };
+        let my_name = if !s.me.name.trim().is_empty() {
+            s.me.name.trim().to_string()
+        } else {
+            s.account.trim().to_string()
+        };
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
+                is_group_thread = t.group;
                 if m.mine {
                     t.has_my_msg = true;
                 }
@@ -2559,6 +2615,13 @@ pub fn update_thread_from_message(
                 }
             }
         }
+        if active || (m.mine && is_latest) {
+            s.unread_mentions.remove(tid);
+        } else if !m.mine
+            && crate::app::store::message_mentions_me(m, &my_uid, &my_name, is_group_thread)
+        {
+            s.unread_mentions.insert(tid.to_string());
+        }
         if found {
             api::sort_threads(&mut s.threads);
             s.sync_unread_badge();
@@ -2578,11 +2641,18 @@ pub fn update_thread_from_message(
 
 pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let action = payload.get("action").and_then(|x| x.as_str()).unwrap_or("");
+    if store.read(cx).app_lock.locked() && action != "quit" {
+        store.update(cx, |_, cx| cx.emit(AppEvent::FocusMainWindow));
+        return;
+    }
     if system::startup_grace_active() && matches!(action, "open-settings" | "open-sync") {
         return;
     }
 
     match action {
+        "tray-unavailable" => {
+            store.update(cx, |_, cx| cx.emit(AppEvent::TrayUnavailable));
+        }
         "show-main" | "focus-main-window" => {
             store.update(cx, |_, cx| {
                 cx.emit(AppEvent::FocusMainWindow);
@@ -3276,4 +3346,84 @@ fn sys_group_invite_members(store: Entity<AppStore>, user_ids: Vec<String>, cx: 
         });
     })
     .detach();
+}
+
+/// Ưu tiên biệt danh (alias) do người dùng đặt riêng khi hiển thị tiêu đề/người gửi
+/// trên thông báo đẩy desktop (cả chat 1-1 lẫn tên người gửi trong nhóm).
+fn resolve_notification_sender_name(
+    threads: &[api::Thread],
+    friends: &[api::FriendItem],
+    tid: &str,
+    sender_uid: &str,
+    raw_sender: &str,
+    is_group: bool,
+) -> String {
+    let target_uid = if is_group {
+        sender_uid.trim()
+    } else if !tid.trim().is_empty() {
+        tid.trim()
+    } else {
+        sender_uid.trim()
+    };
+
+    if !target_uid.is_empty() {
+        if let Some(t) = threads.iter().find(|t| !t.group && t.id == target_uid) {
+            if !t.alias.trim().is_empty() {
+                return t.alias.trim().to_string();
+            }
+            if !is_group && !t.name.trim().is_empty() && t.name.trim() != target_uid {
+                return t.name.trim().to_string();
+            }
+        }
+        if let Some(f) = friends.iter().find(|f| f.uid == target_uid) {
+            if !f.name.trim().is_empty() && f.name.trim() != target_uid {
+                return f.name.trim().to_string();
+            }
+        }
+    }
+
+    raw_sender.to_string()
+}
+
+#[cfg(test)]
+mod notification_sender_tests {
+    use super::resolve_notification_sender_name;
+    use crate::api::{FriendItem, Thread};
+
+    #[test]
+    fn notification_sender_prefers_custom_alias_for_dm_and_group() {
+        let threads = vec![Thread {
+            id: "1001".into(),
+            name: "Quân".into(),
+            alias: "Quân - Dev".into(),
+            ..Default::default()
+        }];
+        let friends = vec![FriendItem {
+            uid: "2002".into(),
+            name: "Hùng Sếp".into(),
+            zalo_name: "Nguyễn Hùng".into(),
+            ..Default::default()
+        }];
+
+        // Chat 1-1: ưu tiên biệt danh thay vì tên Zalo gốc `m.sender` ("Quân").
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "1001", "1001", "Quân", false),
+            "Quân - Dev"
+        );
+        // Chat nhóm: tên người gửi trong nội dung thông báo cũng ưu tiên biệt danh theo `sender_uid`.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "grp_1", "1001", "Quân", true),
+            "Quân - Dev"
+        );
+        // Nếu chưa có thread 1-1 nhưng có trong danh bạ với biệt danh `FriendItem.name` → dùng biệt danh.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "grp_1", "2002", "Nguyễn Hùng", true),
+            "Hùng Sếp"
+        );
+        // Người lạ chưa có biệt danh → giữ nguyên tên gốc từ payload.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
+            "Khách lạ"
+        );
+    }
 }

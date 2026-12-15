@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, AsyncApp, Context, Entity};
@@ -136,6 +136,9 @@ pub fn merge_duplicate_message(existing: &mut api::Message, incoming: api::Messa
     winner.starred = winner.starred || other.starred;
     winner.pending = winner.pending && other.pending;
     winner.failed = winner.failed && other.failed;
+    if !winner.pending && !winner.failed {
+        winner.retry_text = None;
+    }
     *existing = winner;
 }
 
@@ -147,7 +150,7 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
     }
     let mut out: Vec<api::Message> = Vec::with_capacity(list.len());
     let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut by_cli: HashMap<String, usize> = HashMap::new();
+    let mut by_cli: HashMap<(bool, String), usize> = HashMap::new();
     let mut by_exact: HashMap<(i64, bool, String, String), usize> = HashMap::new();
 
     for m in list.drain(..) {
@@ -157,12 +160,15 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
             .flatten()
             .or_else(|| {
                 (!m.cli_id.is_empty())
-                    .then(|| by_cli.get(&m.cli_id).copied())
+                    .then(|| by_cli.get(&(m.mine, m.cli_id.clone())).copied())
                     .flatten()
             })
             .or_else(|| {
                 by_exact.get(&exact_key).copied().filter(|&idx| {
                     let ex = &out[idx];
+                    if distinct_local_sends(ex, &m) {
+                        return false;
+                    }
                     if m.text.is_empty()
                         && !m.id.is_empty()
                         && !ex.id.is_empty()
@@ -183,7 +189,7 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
                 by_id.insert(out[idx].id.clone(), idx);
             }
             if !out[idx].cli_id.is_empty() {
-                by_cli.insert(out[idx].cli_id.clone(), idx);
+                by_cli.insert((out[idx].mine, out[idx].cli_id.clone()), idx);
             }
             by_exact.insert(
                 (
@@ -200,7 +206,7 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
                 by_id.insert(m.id.clone(), idx);
             }
             if !m.cli_id.is_empty() {
-                by_cli.insert(m.cli_id.clone(), idx);
+                by_cli.insert((m.mine, m.cli_id.clone()), idx);
             }
             by_exact.insert(exact_key, idx);
             out.push(m);
@@ -1438,6 +1444,11 @@ pub fn apply_loaded_messages(
         list
     };
 
+    // Reconnect có thể nạp lại lịch sử trước khi POST đang chờ kết nối hoàn tất.
+    if !preserve_older {
+        retain_unsent_text(&existing, &mut final_list);
+    }
+
     // Giữ cờ delivered/seen live qua vòng reload.
     let prev: HashMap<String, (bool, bool)> = existing
         .iter()
@@ -1462,6 +1473,28 @@ pub fn apply_loaded_messages(
         cx.emit(AppEvent::ScrollChatBottom);
     }
     cx.notify();
+}
+
+pub fn distinct_local_sends(a: &api::Message, b: &api::Message) -> bool {
+    (a.retry_text.is_some() || b.retry_text.is_some())
+        && !a.cli_id.is_empty()
+        && !b.cli_id.is_empty()
+        && (a.mine != b.mine || a.cli_id != b.cli_id)
+}
+
+fn retain_unsent_text(previous: &[api::Message], loaded: &mut Vec<api::Message>) {
+    for m in previous {
+        if m.mine
+            && m.kind == "webchat"
+            && (m.pending || m.failed)
+            && m.id.starts_with("pending-")
+            && !loaded
+                .iter()
+                .any(|x| x.id == m.id || (x.mine && !m.cli_id.is_empty() && x.cli_id == m.cli_id))
+        {
+            loaded.push(m.clone());
+        }
+    }
 }
 
 fn collect_unresolved_group_sender_uids(s: &mut AppStore, gtid: &str) -> Vec<String> {
@@ -1956,6 +1989,9 @@ pub(crate) fn clear_unread_in_store(store: &mut AppStore, tid: &str) -> bool {
             }
         }
     }
+    if store.unread_mentions.remove(tid) {
+        changed = true;
+    }
     if store.mark_thread_notifs_read(tid) {
         changed = true;
     }
@@ -2409,6 +2445,12 @@ pub fn send_pending_with_caption(
         return;
     }
     let last_img_idx = items.iter().rposition(|x| x.is_image);
+    // Wire protocol Zalo (zca-js đối chiếu #82): chỉ TẤM ảnh DUY NHẤT mới được
+    // đặt caption vào `desc` của `photo_original/send`. Với album (≥2 ảnh) hoặc
+    // kèm tệp, server render `desc` trên ảnh như trích dẫn/mention của ảnh cuối
+    // và cắt ngắn — caption phải gửi riêng bằng tin nhắn text (nhánh fallback
+    // bên dưới), `desc` để rỗng trên mọi ảnh.
+    let can_be_desc = total_single_image(items.as_slice());
     let groupable_total = items
         .iter()
         .filter(|x| x.is_image && zalo_app::media::is_groupable_image_path(&x.path))
@@ -2442,7 +2484,7 @@ pub fn send_pending_with_caption(
             Vec::with_capacity(items.len());
         let mut img_pos = 0usize;
         for (i, item) in items.into_iter().enumerate() {
-            let cap_attached = !caption_bg.is_empty() && last_img_idx == Some(i);
+            let cap_attached = can_be_desc && !caption_bg.is_empty() && last_img_idx == Some(i);
             let cap = if cap_attached {
                 caption_bg.clone()
             } else {
@@ -2540,10 +2582,13 @@ pub fn send_pending_with_caption(
             let text = emoji_shortcode::to_zalo_wire_emoticons(
                 &emoji_shortcode::convert_all_shortcodes(caption.trim()),
             );
-            if !text.is_empty() {
+            // #0111: caption >2000 UTF-16 phải tách chuỗi tin nối tiếp như text
+            // thường (#0099) — gửi nguyên caption một lần sẽ bị server từ chối.
+            let mut caption_sent = 0usize;
+            for chunk in split_wire_text_chunks(&text) {
                 let tid_cap = tid.clone();
                 let res = spawn_bg(async move {
-                    api::send_text(&tid_cap, &text).await
+                    api::send_text(&tid_cap, &chunk).await
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -2553,10 +2598,17 @@ pub fn send_pending_with_caption(
                             s.show_toast(err, true, cx);
                         }
                     });
-                } else {
-                    sent += 1;
-                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+                    break;
                 }
+                caption_sent += 1;
+                // Người dùng đăng xuất/đổi tài khoản giữa chuỗi → dừng gửi phần còn lại.
+                if !store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen) {
+                    break;
+                }
+            }
+            if caption_sent > 0 {
+                sent += caption_sent;
+                reload_chat_async(store.clone(), tid.clone(), cx).await;
             }
         }
         if sent > 0 {
@@ -2564,6 +2616,215 @@ pub fn send_pending_with_caption(
         }
     })
     .detach();
+}
+
+/// #82: chỉ 1 tấm ảnh duy nhất (không tệp, không album ≥2 ảnh) mới được phép
+/// đặt caption vào `desc` của `photo_original/send`. Còn lại caption phải gửi
+/// riêng bằng tin nhắn text (wire rule của Zalo gốc).
+fn total_single_image(items: &[PendingAttachment]) -> bool {
+    items.len() == 1 && items.first().is_some_and(|x| x.is_image)
+}
+
+/// Giới hạn ký tự (UTF-16 code unit) của một tin nhắn text theo client Zalo
+/// (`2000` — đối chiếu zca-js/openzca; vượt quá server từ chối hoặc payload
+/// textProperties phình to). Tin dài hơn được tách thành chuỗi tin nối tiếp
+/// với `styles[]`/mentions rebase offset, đúng hành vi Zalo gốc (#0099).
+pub(crate) const WIRE_TEXT_LIMIT_UTF16: usize = 2000;
+
+/// Độ dài UTF-16 của một dải byte trong `&str`.
+fn utf16_len_of(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// Chuyển chỉ mục UTF-16 sang chỉ mục byte (biên ký tự gần nhất <= idx).
+fn utf16_to_byte_idx(text: &str, utf16_idx: usize) -> usize {
+    let mut u = 0usize;
+    for (bi, ch) in text.char_indices() {
+        if u >= utf16_idx {
+            return bi;
+        }
+        u += ch.len_utf16();
+        if u > utf16_idx {
+            // idx rơi giữa surrogate pair: lùi về biên trước ký tự này.
+            return bi;
+        }
+    }
+    text.len()
+}
+
+/// `true` nếu offset UTF-16 trùng đúng biên ký tự (không nằm giữa cặp surrogate).
+fn utf16_offset_is_boundary(text: &str, cut: usize) -> bool {
+    let mut u = 0usize;
+    for ch in text.chars() {
+        if u == cut {
+            return true;
+        }
+        if u > cut {
+            return false;
+        }
+        u += ch.len_utf16();
+    }
+    u == cut
+}
+
+/// Trích (pos/len hoặc start/len) của mảng span dạng `{pos?, start?, len, ...}`.
+fn span_bounds(v: &serde_json::Value, pos_key: &str) -> Option<(usize, usize)> {
+    let o = v.as_object()?;
+    let start = match (o.get(pos_key), o.get("start")) {
+        (Some(p), _) => p.as_u64()?,
+        (None, Some(s)) => s.as_u64()?,
+        _ => return None,
+    };
+    let len = o.get("len")?.as_u64()?;
+    Some((start as usize, len as usize))
+}
+
+/// Lập kế hoạch cắt: trả về dải (utf16_start, utf16_end) mỗi tin con.
+/// Không cắt giữa surrogate pair; nếu biên cắt xuyên một mention span thì
+/// lùi về đầu span (hoặc vượt qua cuối span nếu span nằm ngay đầu chunk).
+fn plan_wire_chunks(
+    text: &str,
+    mentions: Option<&serde_json::Value>,
+    limit: usize,
+) -> Vec<(usize, usize)> {
+    let total = utf16_len_of(text);
+    if total <= limit {
+        return vec![(0, total)];
+    }
+    let spans: Vec<(usize, usize)> = mentions
+        .and_then(|m| m.as_array())
+        .map(|arr| arr.iter().filter_map(|v| span_bounds(v, "pos")).collect())
+        .unwrap_or_default();
+    let mut cuts: Vec<usize> = vec![0];
+    let mut cur = 0usize;
+    while cur + limit < total {
+        let mut cut = cur + limit;
+        while cut > cur + 1 && !utf16_offset_is_boundary(text, cut) {
+            cut -= 1;
+        }
+        // Không cắt xuyên mention span.
+        if let Some(&(ms, ml)) = spans.iter().find(|&&(s, l)| s < cut && cut < s + l) {
+            if ms > cur + 1 {
+                cut = ms;
+            } else {
+                cut = ms + ml;
+            }
+        }
+        cuts.push(cut);
+        cur = cut;
+    }
+    cuts.push(total);
+    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Cắt text thuần (không styles/mentions) thành chuỗi tin con ≤ `WIRE_TEXT_LIMIT_UTF16`
+/// — dùng cho caption album fallback (#0111) và các call site không rebase span.
+fn split_wire_text_chunks(text: &str) -> Vec<String> {
+    plan_wire_chunks(text, None, WIRE_TEXT_LIMIT_UTF16)
+        .into_iter()
+        .filter_map(|(cs, ce)| {
+            let b0 = utf16_to_byte_idx(text, cs);
+            let b1 = utf16_to_byte_idx(text, ce);
+            (b0 < b1).then(|| text[b0..b1].to_string())
+        })
+        .collect()
+}
+
+/// Tách `styles` (start/len) sang dải chunk: style cắt ngang biên được clamp
+/// và rebase về offset của từng tin con (định dạng tiếp tục sang tin kế tiếp).
+fn split_spans_start_len(
+    styles: Option<&serde_json::Value>,
+    chunks: &[(usize, usize)],
+) -> Vec<Option<serde_json::Value>> {
+    chunks
+        .iter()
+        .map(|&(cs, ce)| {
+            let arr = styles?.as_array()?;
+            let mut out = Vec::new();
+            for st in arr {
+                let Some((ss, sl)) = span_bounds(st, "start") else { continue };
+                let se = ss + sl;
+                if se <= cs || ss >= ce {
+                    continue;
+                }
+                let mut st2 = st.clone();
+                if let Some(o) = st2.as_object_mut() {
+                    o.insert("start".into(), serde_json::json!(ss.max(cs) - cs));
+                    o.insert("len".into(), serde_json::json!(se.min(ce) - ss.max(cs)));
+                }
+                out.push(st2);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(out))
+            }
+        })
+        .collect()
+}
+
+/// Tách `mentions` (pos/len) tương tự styles.
+fn split_spans_pos_len(
+    mentions: Option<&serde_json::Value>,
+    chunks: &[(usize, usize)],
+) -> Vec<Option<serde_json::Value>> {
+    chunks
+        .iter()
+        .map(|&(cs, ce)| {
+            let arr = mentions?.as_array()?;
+            let mut out = Vec::new();
+            for mn in arr {
+                let Some((ms, ml)) = span_bounds(mn, "pos") else { continue };
+                let me = ms + ml;
+                if me <= cs || ms >= ce {
+                    continue;
+                }
+                let mut mn2 = mn.clone();
+                if let Some(o) = mn2.as_object_mut() {
+                    o.insert("pos".into(), serde_json::json!(ms.max(cs) - cs));
+                    o.insert("len".into(), serde_json::json!(me.min(ce) - ms.max(cs)));
+                }
+                out.push(mn2);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(out))
+            }
+        })
+        .collect()
+}
+
+/// Dấu thời gian ngắn gọn cho tên thư mục cụm tải xuống: `1412-153045` (ngày-giờ).
+fn chrono_like_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Local date qua chrono? Không có chrono — dùng OffsefromUnix: cộng TZ không đáng tin.
+    // Dùng UTC đơn giản: đủ phân biệt các cụm tải trong ngày.
+    let days = now / 86_400;
+    let secs_of_day = now % 86_400;
+    // Công thức ngày từ epoch (số ngày → d/m/y, proleptic Gregorian).
+    let (y, m, d) = civil_from_days(days as i64);
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+/// Ngày dân dụng từ số ngày kể từ 1970-01-01 (thuật toán Howard Hinnant).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 pub fn send_text_payload(
@@ -2651,42 +2912,8 @@ pub fn send_text_payload(
             q
         });
 
-        // Kẹp `ts` lạc quan luôn >= `max_ts + 1` của danh sách hiện tại để lệch đồng hồ máy tính
-        // so với server Zalo KHÔNG BAO GIỜ đẩy tin vừa gửi lên trên tin cũ rồi nhảy thứ tự khi echo về.
-        let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-        let ts = now_ms().max(max_existing_ts.saturating_add(1));
-        let pending_id = format!("pending-{ts}");
-        let opt_quote_meta = quote
-            .as_ref()
-            .and_then(|q| api::parse_quote_meta(&json!({ "quote": q })));
-        let text_props_str = rich_styles
-            .as_ref()
-            .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
-        let opt_raw = match (quote.as_ref(), text_props_str.as_ref()) {
-            (Some(q), Some(tp)) => json!({
-                "action": "rtf",
-                "title": text,
-                "text": text,
-                "params": tp,
-                "quote": q
-            })
-            .to_string(),
-            (None, Some(tp)) => json!({
-                "action": "rtf",
-                "title": text,
-                "text": text,
-                "params": tp
-            })
-            .to_string(),
-            (Some(q), None) => json!({ "text": text, "quote": q }).to_string(),
-            (None, None) => String::new(),
-        };
-        let opt_rtf = if opt_raw.is_empty() {
-            None
-        } else {
-            zalo_app::rtf::parse_rtf(&opt_raw)
-        };
-
+        // #0109: đang xem cache cũ (`has_newer`) thì nạp cache mới TRƯỚC khi tính
+        // `base_ts` — tin lạc quan phải luôn nằm sau tin mới nhất của cache vừa nạp.
         if s.has_newer {
             s.has_newer = false;
             if let Some(mut local) = api::history_cached_only(&tid) {
@@ -2696,29 +2923,11 @@ pub fn send_text_payload(
             }
         }
 
-        s.messages.push(api::Message {
-            id: pending_id.clone(),
-            cli_id: pending_id.clone(),
-            text: text.clone(),
-            ts,
-            mine: true,
-            kind: "webchat".into(),
-            raw: opt_raw,
-            quote: opt_quote_meta,
-            rtf: opt_rtf,
-            pending: true,
-            ..Default::default()
-        });
-        s.messages.sort_by_key(|m| m.ts);
-        s.bump_messages_rev();
-        s.scroll_seq = s.scroll_seq.saturating_add(1);
-        s.at_bottom = true;
-        cx.emit(AppEvent::ScrollChatBottom);
-        sync_thread_preview_in_store(s, &tid, &text, ts);
-        cx.notify();
-
-        let is_group_thread = s.threads.iter().any(|t| t.id == tid && t.group);
-        let mentions = if is_group_thread {
+        // Kẹp `ts` lạc quan luôn >= `max_ts + 1` của danh sách hiện tại để lệch đồng hồ máy tính
+        // so với server Zalo KHÔNG BAO GIỜ đẩy tin vừa gửi lên trên tin cũ rồi nhảy thứ tự khi echo về.
+        let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+        let base_ts = now_ms().max(max_existing_ts.saturating_add(1));
+        let mentions = if is_group {
             let members = if s.group_info.id == tid {
                 s.group_info.members.as_slice()
             } else {
@@ -2729,111 +2938,248 @@ pub fn send_text_payload(
             None
         };
 
-        Some((
-            s.session_gen,
-            tid,
-            text,
-            quote,
-            mentions,
-            rich_styles,
-            pending_id,
-        ))
+        // #0099: text dài hơn giới hạn client Zalo (2000 UTF-16) → tách thành chuỗi
+        // tin nối tiếp với styles/mentions rebase offset (quote chỉ đính tin đầu).
+        let wire_chunks = plan_wire_chunks(&text, mentions.as_ref(), WIRE_TEXT_LIMIT_UTF16);
+        let chunk_styles = split_spans_start_len(rich_styles.as_ref(), &wire_chunks);
+        let chunk_mentions = split_spans_pos_len(mentions.as_ref(), &wire_chunks);
+        let mut pending_chain: Vec<(String, Arc<api::PendingText>)> =
+            Vec::with_capacity(wire_chunks.len());
+        for (ci, &(cs, ce)) in wire_chunks.iter().enumerate() {
+            let ts = base_ts.saturating_add(ci as i64);
+            let chunk_text = {
+                let b0 = utf16_to_byte_idx(&text, cs);
+                let b1 = utf16_to_byte_idx(&text, ce);
+                text[b0..b1].to_string()
+            };
+            if chunk_text.is_empty() {
+                continue;
+            }
+            let pending_id = format!("pending-{ts}");
+            let chunk_styles_val = chunk_styles.get(ci).cloned().flatten();
+            let chunk_mentions_val = chunk_mentions.get(ci).cloned().flatten();
+            let chunk_quote = if ci == 0 { quote.clone() } else { None };
+            let opt_quote_meta = chunk_quote
+                .as_ref()
+                .and_then(|q| api::parse_quote_meta(&json!({ "quote": q })));
+            let text_props_str = chunk_styles_val
+                .as_ref()
+                .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
+            let opt_raw = match (chunk_quote.as_ref(), text_props_str.as_ref()) {
+                (Some(q), Some(tp)) => json!({
+                    "action": "rtf",
+                    "title": chunk_text,
+                    "text": chunk_text,
+                    "params": tp,
+                    "quote": q
+                })
+                .to_string(),
+                (None, Some(tp)) => json!({
+                    "action": "rtf",
+                    "title": chunk_text,
+                    "text": chunk_text,
+                    "params": tp
+                })
+                .to_string(),
+                (Some(q), None) => json!({ "text": chunk_text, "quote": q }).to_string(),
+                (None, None) => String::new(),
+            };
+            let opt_rtf = if opt_raw.is_empty() {
+                None
+            } else {
+                zalo_app::rtf::parse_rtf(&opt_raw)
+            };
+
+            let pending = Arc::new(api::PendingText {
+                client_id: ts,
+                thread_id: tid.clone(),
+                session_gen: api::current_session_gen(),
+                quote: chunk_quote,
+                mentions: chunk_mentions_val,
+                styles: chunk_styles_val,
+            });
+            s.messages.push(api::Message {
+                id: pending_id,
+                cli_id: ts.to_string(),
+                retry_text: Some(pending.clone()),
+                text: chunk_text.clone(),
+                ts,
+                mine: true,
+                kind: "webchat".into(),
+                raw: opt_raw,
+                quote: opt_quote_meta,
+                rtf: opt_rtf,
+                pending: true,
+                ..Default::default()
+            });
+            pending_chain.push((chunk_text, pending));
+        }
+        // Luôn sort: kể cả 1 chunk, cache mới nạp ở trên (`has_newer`) có thể chứa
+        // tin ts lớn hơn `base_ts` cũ → không sort sẽ chèn tin lạc quan vào giữa.
+        s.messages.sort_by_key(|m| m.ts);
+        s.bump_messages_rev();
+        s.scroll_seq = s.scroll_seq.saturating_add(1);
+        s.at_bottom = true;
+        cx.emit(AppEvent::ScrollChatBottom);
+        if let Some((last_text, _)) = pending_chain.last() {
+            sync_thread_preview_in_store(s, &tid, last_text, base_ts);
+        }
+        cx.notify();
+
+        Some((s.session_gen, pending_chain))
     });
 
-    let Some((sess_gen, tid, text, quote, mentions, rich_styles, pending_id)) = prepared else {
+    let Some((sess_gen, pending_chain)) = prepared else {
         return;
     };
 
-    let stop_tid = tid.clone();
-    spawn_bg(async move {
-        api::typing_stop(&stop_tid).await;
+    let stop_tid = pending_chain
+        .first()
+        .map(|(_, p)| p.thread_id.clone())
+        .unwrap_or_default();
+    if !stop_tid.is_empty() {
+        spawn_bg(async move {
+            api::typing_stop(&stop_tid).await;
+        });
+    }
+    dispatch_text_chain(store, sess_gen, pending_chain, cx);
+}
+
+fn begin_retry(m: &mut api::Message, tid: &str, session_gen: u64) -> Option<Arc<api::PendingText>> {
+    let pending = m.retry_text.as_ref()?;
+    if !m.mine
+        || !m.failed
+        || m.pending
+        || pending.thread_id != tid
+        || pending.session_gen != session_gen
+    {
+        return None;
+    }
+    m.pending = true;
+    m.failed = false;
+    Some(pending.clone())
+}
+
+pub fn retry_text(store: Entity<AppStore>, id: &str, cx: &mut App) {
+    let job = store.update(cx, |s, cx| {
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return None;
+        }
+        let tid = s.active.as_deref()?;
+        let m = s.messages.iter_mut().find(|m| m.id == id)?;
+        let pending = begin_retry(m, tid, api::current_session_gen())?;
+        let text = m.text.clone();
+        s.bump_messages_rev();
+        cx.notify();
+        Some((s.session_gen, text, pending))
     });
+    if let Some((sess_gen, text, pending)) = job {
+        dispatch_text(store, sess_gen, text, pending, cx);
+    }
+}
 
+fn dispatch_text(
+    store: Entity<AppStore>,
+    sess_gen: u64,
+    text: String,
+    pending: Arc<api::PendingText>,
+    cx: &mut App,
+) {
+    dispatch_text_chain(store, sess_gen, vec![(text, pending)], cx);
+}
+
+/// Gửi tuần tự (đúng thứ tự) một chuỗi tin — dùng cho tin thường và tin dài
+/// tách chunk (#0099): chunk i hoàn thành (hoặc thất bại) mới tới chunk i+1,
+/// tránh server nhận lệch thứ tự do HTTP song song.
+fn dispatch_text_chain(
+    store: Entity<AppStore>,
+    sess_gen: u64,
+    chain: Vec<(String, Arc<api::PendingText>)>,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let text_bg = text.clone();
-        let (sent_res, quote_fallback_used) = spawn_bg(async move {
-            if rich_styles.is_some() || mentions.is_some() {
-                match api::send_text_full(
-                    &tid_bg,
-                    &text_bg,
-                    quote.clone(),
-                    mentions.clone(),
-                    rich_styles.clone(),
-                )
-                .await
-                {
-                    Ok(ids) => (Ok(ids), false),
-                    Err(_) if quote.is_some() => (
-                        api::send_text_full(&tid_bg, &text_bg, None, mentions, rich_styles).await,
-                        true,
-                    ),
-                    Err(e) => (Err(e), false),
-                }
-            } else {
-                match quote {
-                    Some(q) => match api::send_text_quote(&tid_bg, &text_bg, q).await {
-                        Ok(ids) => (Ok(ids), false),
-                        Err(_) => {
-                            let r = api::send_text(&tid_bg, &text_bg).await;
-                            let fb = r.is_ok();
-                            (r, fb)
-                        }
-                    },
-                    None => (api::send_text(&tid_bg, &text_bg).await, false),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|e| (Err(e.to_string()), false));
+        for (text, pending) in chain {
+            settle_text_send(&store, sess_gen, text, pending, cx).await;
+        }
+    })
+    .detach();
+}
 
-        store.update(cx, |s, cx| {
-            if !s.logged_in || s.session_gen != sess_gen {
-                return;
-            }
-            if quote_fallback_used {
-                let msg = i18n::t(
-                    s.lang(),
-                    "Không gửi được trích dẫn, đã gửi text",
-                    "Could not send quote, sent text only",
-                );
-                s.show_toast(msg, true, cx);
-            }
-            match sent_res {
-                Ok((cli, mid)) => {
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                            m.id = if mid.is_empty() { cli.clone() } else { mid };
-                            m.cli_id = cli;
-                            m.pending = false;
-                            m.failed = false;
-                        }
-                        dedupe_messages(&mut s.messages);
-                        s.bump_messages_rev();
-                        if !s.has_newer {
-                            api::update_thread_msg_cache(&tid, &s.messages);
+async fn settle_text_send(
+    store: &Entity<AppStore>,
+    sess_gen: u64,
+    text: String,
+    pending: Arc<api::PendingText>,
+    cx: &mut AsyncApp,
+) {
+    let tid = pending.thread_id.clone();
+    let pending_id = format!("pending-{}", pending.client_id);
+    let sent_res = spawn_bg(async move { api::send_pending_text(&text, &pending).await })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+    store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen {
+            return;
+        }
+        if matches!(sent_res, Ok((_, true))) {
+            let msg = i18n::t(
+                s.lang(),
+                "Không gửi được trích dẫn, đã gửi text",
+                "Could not send quote, sent text only",
+            );
+            s.show_toast(msg, true, cx);
+        }
+        match sent_res {
+            Ok((mid, without_quote)) => {
+                if s.active.as_deref() == Some(tid.as_str()) {
+                    if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
+                        m.id = if mid.is_empty() {
+                            m.cli_id.clone()
                         } else {
-                            api::invalidate_thread_msg_cache(&tid);
+                            mid
+                        };
+                        m.retry_text = None;
+                        if without_quote {
+                            m.quote = None;
+                            if let Ok(Value::Object(mut raw)) = serde_json::from_str(&m.raw) {
+                                raw.remove("quote");
+                                m.raw = Value::Object(raw).to_string();
+                            }
                         }
+                        m.pending = false;
+                        m.failed = false;
+                    }
+                    dedupe_messages(&mut s.messages);
+                    s.bump_messages_rev();
+                    if !s.has_newer {
+                        api::update_thread_msg_cache(&tid, &s.messages);
                     } else {
                         api::invalidate_thread_msg_cache(&tid);
                     }
-                }
-                Err(e) => {
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                            m.pending = false;
-                            m.failed = true;
-                        }
-                        s.bump_messages_rev();
-                    }
-                    s.show_toast(e, true, cx);
+                } else {
+                    api::invalidate_thread_msg_cache(&tid);
                 }
             }
-            cx.notify();
-        });
-    })
-    .detach();
+            Err(e) => {
+                if s.active.as_deref() == Some(tid.as_str()) {
+                    // Lịch sử hoặc WS đã xác nhận thì bỏ qua lỗi HTTP đến muộn.
+                    let Some(m) = s
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.id == pending_id && m.pending)
+                    else {
+                        return;
+                    };
+                    m.pending = false;
+                    m.failed = true;
+                    s.bump_messages_rev();
+                }
+                s.show_toast(e, true, cx);
+            }
+        }
+        cx.notify();
+    });
 }
 
 pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
@@ -6559,6 +6905,50 @@ pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     .detach();
 }
 
+/// Ghi bền (JSON theo tài khoản) ánh xạ URL → đường dẫn đã lưu ngoài kho nội bộ
+/// (hình/video/folder) để trạng thái "đã lưu / Mở thư mục" còn sau khi khởi động lại.
+/// `uid` chốt tại thời điểm gọi để tác vụ nền không ghi nhầm tài khoản sau khi đổi acc.
+fn remember_saved_file(uid: String, url: String, path: String) {
+    if url.trim().is_empty() || path.trim().is_empty() {
+        return;
+    }
+    drop(spawn_bg(async move {
+        api::remember_saved_file(&uid, &url, &path);
+    }));
+}
+
+/// Nạp lại trạng thái đã lưu (hình/video/folder) sau khi đăng nhập hoặc khởi động app.
+/// Chốt `(session_gen, uid)` trước khi đọc đĩa và kiểm tra lại khi áp vào store để
+/// không rò bản ghi của tài khoản cũ sang tài khoản mới.
+pub async fn hydrate_saved_files_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
+    let (sess_gen, uid) = store.read_with(cx, |s, _| (s.session_gen, s.my_uid.clone()));
+    let load_uid = uid.clone();
+    let loaded = spawn_bg(async move { api::load_saved_file_records(&load_uid) })
+        .await
+        .unwrap_or_default();
+    if loaded.is_empty() {
+        return;
+    }
+    let _ = store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen {
+            return;
+        }
+        if !uid.is_empty() && !s.my_uid.is_empty() && s.my_uid != uid {
+            return;
+        }
+        let mut changed = false;
+        for (url, path) in loaded {
+            if !s.saved_files.contains_key(&url) {
+                s.saved_files.insert(url, path);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    });
+}
+
 /// Lưu tệp ra thư mục người dùng chọn qua hộp thoại Save As gốc của OS:
 /// - Mặc định trỏ sẵn vào thư mục Download đã chọn (hoặc tự nhận diện `Downloads` của OS).
 /// - Nếu đã trùng tên trong thư mục đích, tự động gợi ý `ten (1).ext`, `ten (2).ext`…
@@ -6644,7 +7034,8 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
                 Ok(saved_path) => {
                     // Cập nhật `saved_files` để bubble & Info sidebar chuyển ngay sang "Đã tải"
                     // với nút Mở tệp / Mở thư mục trỏ thẳng tới file vừa lưu trong Downloads!
-                    s.saved_files.insert(url, saved_path.clone());
+                    s.saved_files.insert(url.clone(), saved_path.clone());
+                    remember_saved_file(s.my_uid.clone(), url.clone(), saved_path.clone());
                     let fname = Path::new(&saved_path)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -6688,7 +7079,9 @@ pub fn open_or_download_file(
     if !known.is_empty() && Path::new(&known).exists() {
         if !url.trim().is_empty() {
             store.update(cx, |s, cx| {
-                s.saved_files.insert(url.trim().to_string(), known.clone());
+                let u = url.trim().to_string();
+                s.saved_files.insert(u.clone(), known.clone());
+                remember_saved_file(s.my_uid.clone(), u, known.clone());
                 cx.notify();
             });
         }
@@ -6758,7 +7151,8 @@ pub fn open_or_download_file(
             }
             match res {
                 Ok((path, from_cache)) => {
-                    s.saved_files.insert(url, path.clone());
+                    s.saved_files.insert(url.clone(), path.clone());
+                    remember_saved_file(s.my_uid.clone(), url.clone(), path.clone());
                     open_local(&path);
                     if !from_cache {
                         let prefix = i18n::t(s.lang(), "Đã tải", "Downloaded");
@@ -6923,7 +7317,8 @@ pub fn open_or_download_folder(
             match res {
                 Ok((dir_path, from_cache)) => {
                     if !url.is_empty() {
-                        s.saved_files.insert(url, dir_path.clone());
+                        s.saved_files.insert(url.clone(), dir_path.clone());
+                        remember_saved_file(s.my_uid.clone(), url.clone(), dir_path.clone());
                     }
                     open_local(&dir_path);
                     if !from_cache {
@@ -7130,7 +7525,8 @@ pub fn download_image_save_as(store: Entity<AppStore>, url: String, name: String
             }
             match res {
                 Ok(saved_path) => {
-                    s.saved_files.insert(url, saved_path.clone());
+                    s.saved_files.insert(url.clone(), saved_path.clone());
+                    remember_saved_file(s.my_uid.clone(), url, saved_path.clone());
                     let fname = Path::new(&saved_path)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -7307,7 +7703,8 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             }
             let ok = saved_pairs.len();
             for (u, p) in saved_pairs {
-                s.saved_files.insert(u, p);
+                s.saved_files.insert(u.clone(), p.clone());
+                remember_saved_file(s.my_uid.clone(), u, p);
             }
             let msg = if ok == 0 {
                 if all_images {
@@ -7335,12 +7732,163 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 format!("Saved {ok}/{total} items to \"{folder_label}\"")
             } else {
                 format!("Đã lưu {ok}/{total} mục vào \"{folder_label}\"")
-            };
+            }
+            ;
             s.show_toast(msg, ok < total, cx);
             ok > 0 && s.show_info
         });
         if reload_info {
             cx.update(|cx| load_info_now(store, cx));
+        }
+    })
+    .detach();
+}
+
+/// Mở thư mục chứa bản đã lưu của cụm media (menu "Mở trong thư mục" / nút hover).
+/// Chọn thư mục của file có mtime mới nhất trong cụm để luôn trỏ thư mục vừa lưu
+/// gần nhất (kể cả khi một vài mục còn đường dẫn cũ).
+pub fn open_saved_media_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    let dir = {
+        let s = store.read(cx);
+        let is_group = s.active_thread().is_some_and(|t| t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        run.into_iter()
+            .filter_map(|i| {
+                let m = s.messages.get(i)?;
+                let mm = crate::ui::menu::media_menu_of(m)?;
+                let path = s.saved_files.get(&mm.url)?;
+                let pb = std::path::Path::new(path);
+                if path.trim().is_empty() || !pb.is_file() {
+                    return None;
+                }
+                let parent = pb.parent()?.to_string_lossy().into_owned();
+                if parent.is_empty() {
+                    return None;
+                }
+                let mtime = std::fs::metadata(pb).and_then(|md| md.modified()).ok();
+                Some((mtime, parent))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, parent)| parent)
+    };
+    if let Some(dir) = dir {
+        crate::app::reveal_in_folder(&dir);
+    } else {
+        // Chưa có bản lưu (race sau khi xoá cache): tải lại cụm như hành vi cũ.
+        download_msg_media(store, idx, cx);
+    }
+}
+
+/// Lưu TOÀN BỘ ảnh trong cụm album vào thư mục do người dùng chọn.
+/// Cập nhật `saved_files` của mọi mục sang đường dẫn mới để "Mở trong thư mục"
+/// và nút hover mở đúng thư mục vừa chọn (ghi đè đường dẫn lưu trước đó).
+pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    let (sess_gen, tid, items, initial_dir, lang) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        let is_group = s.active_thread().is_some_and(|t| t.group);
+        let tid = s.active.clone().unwrap_or_default();
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let mut items: Vec<(String, String)> = Vec::new();
+        for (seq, i) in run.into_iter().enumerate() {
+            let Some(m) = s.messages.get(i) else { continue };
+            let Some(mm) = crate::ui::menu::media_menu_of(m) else {
+                continue;
+            };
+            if !mm.savable || mm.url.trim().is_empty() {
+                continue;
+            }
+            let name = if seq == 0 {
+                mm.name
+            } else if let Some((stem, ext)) = mm.name.rsplit_once('.') {
+                format!("{stem}_{}.{ext}", seq + 1)
+            } else {
+                format!("{}_{}", mm.name, seq + 1)
+            };
+            items.push((mm.url, name));
+        }
+        if items.is_empty() {
+            return;
+        }
+        let initial_dir = s
+            .messages
+            .get(idx)
+            .and_then(crate::ui::menu::media_menu_of)
+            .and_then(|mm| s.saved_files.get(&mm.url).cloned())
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .parent()
+                    .map(|d| d.to_path_buf())
+            })
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(crate::system::window_state::effective_download_dir);
+        (s.session_gen, tid, items, initial_dir, s.lang())
+    };
+    let total = items.len();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let dlg_title =
+            i18n::t(lang, "Chọn thư mục lưu ảnh", "Choose folder to save images").to_string();
+        let picked = spawn_bg(async move {
+            crate::app::pick_folder_native(&dlg_title, Some(&initial_dir)).await
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(dir_str) = picked else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir_str);
+        if !dir.is_dir() {
+            return;
+        }
+        let tid_bg = tid.clone();
+        let dir_bg = dir.clone();
+        let saved = spawn_bg(async move {
+            let mut saved: Vec<(String, String)> = Vec::new();
+            for (url, name) in items {
+                let unique = api::next_download_file_name(&dir_bg, &name);
+                let dest = dir_bg.join(&unique);
+                match api::export_media_to_path(&tid_bg, &url, &dest).await {
+                    Ok(path) => saved.push((url, path)),
+                    Err(e) => {
+                        eprintln!("[media] lưu vào thư mục đã chọn thất bại ({name}): {e}")
+                    }
+                }
+            }
+            saved
+        })
+        .await
+        .unwrap_or_default();
+        let ok = saved.len();
+        let dir_string = dir.to_string_lossy().into_owned();
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            for (u, p) in &saved {
+                // Ghi đè đường dẫn lưu trước đó → mọi action "Mở thư mục" trỏ thư mục mới.
+                s.saved_files.insert(u.clone(), p.clone());
+                remember_saved_file(s.my_uid.clone(), u.clone(), p.clone());
+            }
+            let msg = if ok == 0 {
+                i18n::t(
+                    s.lang(),
+                    "Không lưu được ảnh nào vào thư mục đã chọn",
+                    "Failed to save any images to the chosen folder",
+                )
+                .to_string()
+            } else if s.lang().is_en() {
+                format!("Saved {ok}/{total} images to {dir_string}")
+            } else {
+                format!("Đã lưu {ok}/{total} ảnh vào {dir_string}")
+            };
+            s.show_toast(msg, ok < total, cx);
+            cx.notify();
+        });
+        if ok > 0 {
+            crate::app::reveal_in_folder(&dir_string);
         }
     })
     .detach();
@@ -7524,6 +8072,90 @@ pub(crate) fn build_group_mentions_json(
         None
     } else {
         Some(serde_json::Value::Array(items))
+    }
+}
+
+#[cfg(test)]
+mod pending_text_tests {
+    use super::*;
+
+    fn local(id: i64, failed: bool) -> api::Message {
+        api::Message {
+            id: format!("pending-{id}"),
+            cli_id: id.to_string(),
+            text: "ok".into(),
+            kind: "webchat".into(),
+            mine: true,
+            pending: !failed,
+            failed,
+            retry_text: Some(Arc::new(api::PendingText {
+                client_id: id,
+                thread_id: "g1".into(),
+                session_gen: 7,
+                quote: Some(json!({"msgId": "q"})),
+                mentions: Some(json!([{"uid":"123"}])),
+                styles: Some(json!([{"st":"b"}])),
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reload_keeps_only_local_unsent_text_once() {
+        let before = [local(1, false), local(2, true), local(3, false)];
+        let sent = api::Message {
+            id: "server".into(),
+            cli_id: "1".into(),
+            mine: true,
+            ..Default::default()
+        };
+        let peer = api::Message {
+            id: "peer".into(),
+            cli_id: "2".into(),
+            ..Default::default()
+        };
+        let mut loaded = vec![sent, peer];
+        retain_unsent_text(&before, &mut loaded);
+        retain_unsent_text(&before, &mut loaded);
+        assert_eq!(
+            loaded.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["server", "peer", "pending-2", "pending-3"]
+        );
+    }
+
+    #[test]
+    fn confirmed_echo_replaces_failed_text_but_not_a_second_identical_send() {
+        let echo = api::Message {
+            id: "server".into(),
+            cli_id: "2".into(),
+            kind: "webchat".into(),
+            text: "ok".into(),
+            mine: true,
+            ..Default::default()
+        };
+        let before = [local(1, false), local(2, true)];
+        let mut loaded = vec![echo.clone()];
+        retain_unsent_text(&before, &mut loaded);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].id, "pending-1");
+        let mut merged = vec![before[0].clone(), before[1].clone(), echo];
+        dedupe_messages(&mut merged);
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].pending);
+        assert_eq!(merged[1].id, "server");
+        assert!(!merged[1].failed && !merged[1].pending && merged[1].retry_text.is_none());
+    }
+
+    #[test]
+    fn retry_preserves_payload_once_and_checks_thread_and_session() {
+        let mut failed = local(10, true);
+        let original = failed.retry_text.clone().unwrap();
+        assert!(begin_retry(&mut failed, "g2", 7).is_none());
+        assert!(begin_retry(&mut failed, "g1", 8).is_none());
+        let retry = begin_retry(&mut failed, "g1", 7).unwrap();
+        assert_eq!(retry, original);
+        assert!(failed.pending && !failed.failed);
+        assert!(begin_retry(&mut failed, "g1", 7).is_none());
     }
 }
 
@@ -7715,5 +8347,118 @@ mod mention_tests {
         assert_eq!(q2.file_name().unwrap(), "ALBUM (1).JPG");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wire_chunk_tests {
+    use super::*;
+
+    /// Nối các chunk lại phải khớp nguyên văn bản gốc; mỗi chunk là biên ký tự.
+    #[test]
+    fn chunks_reassemble_the_original_text() {
+        let text = "a".repeat(4500);
+        let chunks = plan_wire_chunks(&text, None, WIRE_TEXT_LIMIT_UTF16);
+        assert!(chunks.len() >= 3);
+        let joined: String = chunks
+            .iter()
+            .map(|&(s, e)| {
+                let b0 = utf16_to_byte_idx(&text, s);
+                let b1 = utf16_to_byte_idx(&text, e);
+                text[b0..b1].to_string()
+            })
+            .collect();
+        assert_eq!(joined, text);
+        for &(s, e) in &chunks {
+            assert!((e - s) <= WIRE_TEXT_LIMIT_UTF16);
+            let b0 = utf16_to_byte_idx(&text, s);
+            assert!(text.is_char_boundary(b0));
+            let b1 = utf16_to_byte_idx(&text, e);
+            assert!(text.is_char_boundary(b1));
+        }
+    }
+
+    /// Không cắt giữa cặp surrogate (emoji 2 UTF-16 unit sát biên cắt).
+    #[test]
+    fn chunks_do_not_split_surrogate_pairs() {
+        // "a"*1999 + emoji (2 unit) + "b"*100 → biên cắt 2000 rơi giữa emoji.
+        let text = format!("{}🦊{}", "a".repeat(1999), "b".repeat(100));
+        let chunks = plan_wire_chunks(&text, None, WIRE_TEXT_LIMIT_UTF16);
+        let first_end = chunks[0].1;
+        // Biên phải lùi về 1999 (trước emoji) chứ không đứng giữa cặp surrogate.
+        assert_eq!(first_end, 1999);
+        let joined: String = chunks
+            .iter()
+            .map(|&(s, e)| {
+                let b0 = utf16_to_byte_idx(&text, s);
+                let b1 = utf16_to_byte_idx(&text, e);
+                text[b0..b1].to_string()
+            })
+            .collect();
+        assert_eq!(joined, text);
+    }
+
+    /// Mention span không bị cắt làm hai.
+    #[test]
+    fn chunks_do_not_split_mentions() {
+        let text = "x".repeat(1998) + "@Long" + &"y".repeat(50);
+        let mentions = json!([{"uid": "u1", "pos": 1998, "len": 5}]);
+        let chunks = plan_wire_chunks(&text, Some(&mentions), WIRE_TEXT_LIMIT_UTF16);
+        // Biên cắt lùi về 1998 (đầu mention).
+        assert_eq!(chunks[0].1, 1998);
+        let m2 = split_spans_pos_len(Some(&mentions), &chunks);
+        // Mention nằm trọn trong chunk 2, pos rebase về 0.
+        assert_eq!(m2[0], None);
+        assert_eq!(
+            m2[1].as_ref().and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1)
+        );
+        let o = m2[1].clone().unwrap();
+        assert_eq!(o[0]["pos"], json!(0));
+        assert_eq!(o[0]["len"], json!(5));
+    }
+
+    /// Style cắt ngang biên được clamp + rebase cả 2 phía (định dạng nối tiếp).
+    #[test]
+    fn styles_crossing_boundary_are_clamped_and_rebased() {
+        let text = "a".repeat(1990) + &"b".repeat(100);
+        let styles = json!([{"start": 1985, "len": 30, "st": 1}]);
+        let chunks = plan_wire_chunks(&text, None, WIRE_TEXT_LIMIT_UTF16);
+        let out = split_spans_start_len(Some(&styles), &chunks);
+        let s1 = out[0].as_ref().unwrap();
+        assert_eq!(s1[0]["start"], json!(1985));
+        assert_eq!(s1[0]["len"], json!(15)); // 1985..2000
+        let s2 = out[1].as_ref().unwrap();
+        assert_eq!(s2[0]["start"], json!(0)); // rebase
+        assert_eq!(s2[0]["len"], json!(15)); // 2000..2015
+    }
+
+    /// Text ngắn → đúng 1 chunk; text đúng 2000 → 1 chunk; 2001 → 2 chunk.
+    #[test]
+    fn chunk_count_boundaries() {
+        assert_eq!(plan_wire_chunks(&"a".repeat(100), None, WIRE_TEXT_LIMIT_UTF16).len(), 1);
+        assert_eq!(
+            plan_wire_chunks(&"a".repeat(2000), None, WIRE_TEXT_LIMIT_UTF16).len(),
+            1
+        );
+        assert_eq!(
+            plan_wire_chunks(&"a".repeat(2001), None, WIRE_TEXT_LIMIT_UTF16).len(),
+            2
+        );
+    }
+
+    /// #0111: caption album fallback (>2000 UTF-16) phải được cắt như text thường
+    /// và nối lại khớp nguyên văn.
+    #[test]
+    fn plain_text_chunks_stay_under_wire_limit() {
+        let caption = "Ưu đãi cuối tuần ".repeat(300);
+        let chunks = split_wire_text_chunks(&caption);
+        assert!(chunks.len() > 1, "caption dài phải tách nhiều tin");
+        assert!(chunks
+            .iter()
+            .all(|c| utf16_len_of(c) <= WIRE_TEXT_LIMIT_UTF16));
+        assert_eq!(chunks.concat(), caption);
+        assert!(split_wire_text_chunks("").is_empty());
+        assert_eq!(split_wire_text_chunks("ngắn"), vec!["ngắn".to_string()]);
     }
 }

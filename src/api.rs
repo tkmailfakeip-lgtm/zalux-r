@@ -357,6 +357,16 @@ pub struct QuoteMeta {
     pub media_type: String,
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub struct PendingText {
+    pub client_id: i64,
+    pub thread_id: String,
+    pub session_gen: u64,
+    pub quote: Option<Value>,
+    pub mentions: Option<Value>,
+    pub styles: Option<Value>,
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Message {
     pub id: String,
@@ -385,6 +395,8 @@ pub struct Message {
     pub pending: bool,
     /// Gửi lỗi (giữ bubble để thử lại).
     pub failed: bool,
+    /// Chỉ giữ trong RAM khi chờ gửi hoặc chờ người dùng thử lại.
+    pub retry_text: Option<std::sync::Arc<PendingText>>,
     /// Nội dung rich đã giải mã cho tin OA/ZInstant/webcontent/action-list.
     /// `None` = render text thường. Xem `zalo_app::rich` + `ui::rich::RichCard`.
     pub rich: Option<zalo_app::rich::RichMessage>,
@@ -2210,6 +2222,7 @@ pub fn message_from_row(v: &Value) -> Message {
         mentions,
         pending: false,
         failed: false,
+        retry_text: None,
         rich,
         rtf,
         delivered: bool_of(v, "delivered"),
@@ -2958,6 +2971,27 @@ pub async fn send_text_full(
         .await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
+}
+
+pub async fn send_pending_text(
+    text: &str,
+    pending: &PendingText,
+) -> Result<(String, bool), String> {
+    if current_session_gen() != pending.session_gen {
+        return Err("Phiên đăng nhập đã thay đổi".into());
+    }
+    let (v, without_quote) = core()
+        .send_text_with_id(
+            &pending.thread_id,
+            text,
+            pending.client_id,
+            pending.quote.clone(),
+            pending.mentions.clone(),
+            pending.styles.clone(),
+        )
+        .await?;
+    invalidate_thread_msg_cache(&pending.thread_id);
+    Ok((sent_ids(&v).1, without_quote))
 }
 
 pub async fn mark_seen(tid: &str) -> Result<(), String> {
@@ -4281,6 +4315,14 @@ pub async fn save_media(url: &str, name_hint: &str) -> Result<String, String> {
     save_media_for_thread("", "", "", url, name_hint).await
 }
 
+/// #84: buộc tải lại media (xoá cache hỏng + tải lại từ CDN) cho nút "Tải lại".
+pub async fn redownload_media(url: &str, name_hint: &str) -> Result<String, String> {
+    let path = core()
+        .force_redownload_media("", "", "", url, name_hint)
+        .await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// Xuất (Save As) media/tệp ra đường dẫn do người dùng chọn (ưu tiên copy từ kho tài khoản nếu đã tải).
 pub async fn export_media_to_path(
     thread_id: &str,
@@ -4308,6 +4350,16 @@ pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> Str
 /// File đã từng tải về máy trong kho tài khoản (`local_files`, fallback `downloads/` cũ).
 pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
+}
+
+/// Nạp bản đồ URL → đường dẫn đã lưu ngoài kho nội bộ (per-account, bền qua restart).
+pub fn load_saved_file_records(uid: &str) -> std::collections::HashMap<String, String> {
+    core().load_saved_file_records(uid)
+}
+
+/// Ghi nhớ đường dẫn đã lưu cho URL (gọi trên luồng nền — có I/O file JSON).
+pub fn remember_saved_file(uid: &str, url: &str, path: &str) {
+    core().remember_saved_file_record(uid, url, path);
 }
 
 /// Ghi nhận thư mục đã giải nén trên máy vào bảng `local_files` (`kind = "folder"`).

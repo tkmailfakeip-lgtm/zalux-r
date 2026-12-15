@@ -21,7 +21,7 @@ mod system;
 #[allow(dead_code)]
 mod ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,9 +56,11 @@ fn open_main_window(
     reopening_main: Rc<RefCell<bool>>,
     cx: &mut App,
 ) {
+    *reopening_main.borrow_mut() = true;
     let (logged_in, me_name) = {
         let s = store.read(cx);
-        (s.logged_in, s.me.name.trim().to_string())
+        let name = if s.app_lock.locked() { "" } else { s.me.name.trim() };
+        (s.logged_in, name.to_string())
     };
     let (w, h, maximized) = if logged_in {
         let (sw, sh, smax) = system::saved_chat_window_size();
@@ -140,15 +142,45 @@ fn open_main_window(
     .detach();
 }
 
+#[cfg(target_os = "linux")]
+const VULKAN_ICD_DIRS: [&str; 2] = ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
+
+#[cfg(target_os = "linux")]
+fn lavapipe_icd(dirs: &[&str]) -> Option<std::path::PathBuf> {
+    let native = format!("lvp_icd.{}.json", std::env::consts::ARCH);
+    for dir in dirs {
+        for name in [native.as_str(), "lvp_icd.json"] {
+            let path = std::path::Path::new(dir).join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// Trên Linux, nếu máy có GPU phần cứng (`/dev/dri/renderD128`) và có sẵn Vulkan ICD tương ứng,
 /// chỉ định `VK_DRIVER_FILES` bỏ qua `lvp_icd` (driver CPU `llvmpipe`) để tránh `wgpu` nạp thừa
 /// `libLLVM.so` + `libgallium` (~35 MB RAM chết). Nếu không tìm thấy ICD phần cứng phù hợp sẽ giữ nguyên mặc định.
 #[cfg(target_os = "linux")]
-fn configure_hardware_vulkan_icd() {
+fn configure_vulkan_icd() {
     if std::env::var_os("VK_DRIVER_FILES").is_some()
         || std::env::var_os("VK_ICD_FILENAMES").is_some()
         || selftest::is_headless_self_test()
     {
+        return;
+    }
+    // Chọn Lavapipe trước khi dò GPU để dùng được cả khi không có render node.
+    if std::env::args_os().any(|arg| arg == "--lavapipe") {
+        let Some(path) = lavapipe_icd(&VULKAN_ICD_DIRS) else {
+            eprintln!(
+                "Zalux: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
+                 Hãy cài driver Vulkan của Mesa hoặc chạy lại không kèm --lavapipe."
+            );
+            std::process::exit(1);
+        };
+        // Chạy đơn luồng trước khi khởi tạo Tokio/GPUI/Vulkan.
+        unsafe { std::env::set_var("VK_DRIVER_FILES", path) };
         return;
     }
     if !std::path::Path::new("/dev/dri/renderD128").exists() {
@@ -166,7 +198,7 @@ fn configure_hardware_vulkan_icd() {
     };
     let mut matched = Vec::new();
     let mut non_lvp = Vec::new();
-    for dir in ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"] {
+    for dir in VULKAN_ICD_DIRS {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -268,6 +300,44 @@ fn configure_safe_stdio_log() {
     }
 }
 
+/// Parity Windows với `configure_safe_stdio_log` (#79): với `windows_subsystem = "windows"`
+/// stderr/stdout không gắn đâu cả, mọi `eprintln!` chẩn đoán (luồng QR, sync, call) đều
+/// mất trắng. Chuyển hướng cả hai handle sang `<data_dir>/app.log` (quay vòng 2 MB),
+/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `ZALUX_STDERR=1` để giữ terminal.
+#[cfg(target_os = "windows")]
+fn configure_safe_stdio_log_windows() {
+    use std::os::windows::io::AsRawHandle;
+
+    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+        || selftest::is_headless_self_test()
+    {
+        return;
+    }
+
+    let Some(dir) = zalo_app::default_data_dir().ok() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    zalo_app::vault::set_dir_mode_0700(&dir);
+    let log_path = dir.join("app.log");
+    rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    else {
+        return;
+    };
+    let handle = file.as_raw_handle();
+    // Giữ handle sống suốt tiến trình (không đóng khi `file` bị drop).
+    std::mem::forget(file);
+    unsafe {
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+    }
+}
+
 fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
@@ -276,11 +346,14 @@ fn main() {
         std::process::exit(code);
     }
 
+    #[cfg(target_os = "linux")]
+    configure_vulkan_icd();
+
     #[cfg(unix)]
     configure_safe_stdio_log();
 
-    #[cfg(target_os = "linux")]
-    configure_hardware_vulkan_icd();
+    #[cfg(target_os = "windows")]
+    configure_safe_stdio_log_windows();
 
     // Khống chế glibc C arenas cho các thư viện C (`libsqlite3`, `Mesa`, `Vulkan`)
     // vốn không đi qua `#[global_allocator]` của Rust. Phải gọi sớm trước khi spawn thread.
@@ -468,6 +541,7 @@ fn main() {
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let hidden_by_tray = Rc::new(Cell::new(false));
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -476,13 +550,25 @@ fn main() {
         {
             let main_win_sub = main_win.clone();
             let reopening_sub = reopening_main.clone();
+            let hidden_sub = hidden_by_tray.clone();
             let incoming_win_sub = incoming_win.clone();
             let active_win_sub = active_win.clone();
             let boot_win_sub = boot_win.clone();
             let icon_sub = app_icon.clone();
             cx.subscribe(&store, move |store, ev: &app::AppEvent, cx| match ev {
-                app::AppEvent::FocusMainWindow => {
+                app::AppEvent::FocusMainWindow
+                | app::AppEvent::TrayUnavailable
+                | app::AppEvent::LoggedInChanged(false) => {
                     let existing = *main_win_sub.borrow();
+                    if system::is_quitting() || *reopening_sub.borrow() {
+                        return;
+                    }
+                    if existing.is_some()
+                        && matches!(ev, app::AppEvent::TrayUnavailable | app::AppEvent::LoggedInChanged(false))
+                    {
+                        return;
+                    }
+                    hidden_sub.set(false);
                     if let Some(h) = existing {
                         let is_active = h
                             .update(cx, |_, window, _| window.is_window_active())
@@ -495,6 +581,7 @@ fn main() {
                         // tạo lại surface sạch (giữ nguyên toàn bộ `AppStore`) để Wayland map & focus.
                         #[cfg(target_os = "linux")]
                         {
+                            *reopening_sub.borrow_mut() = true;
                             let logged_in = store.read(cx).logged_in;
                             let _ = h.update(cx, |_, window, _| {
                                 if logged_in {
@@ -507,7 +594,6 @@ fn main() {
                                 }
                                 window.remove_window();
                             });
-                            *reopening_sub.borrow_mut() = true;
                             *main_win_sub.borrow_mut() = None;
                             open_main_window(
                                 store.clone(),
@@ -605,7 +691,7 @@ fn main() {
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
         app::updater_actions::start_background_update_check(store.clone(), cx);
-        app::events::boot_session(store.clone(), cx);
+        ui::app_lock::start(store.clone(), cx);
         if !selftest::is_headless_self_test() {
             mcp::start_if_configured();
         }
@@ -615,12 +701,16 @@ fn main() {
         {
             let main_win_closed = main_win.clone();
             let reopening_closed = reopening_main.clone();
+            let hidden_closed = hidden_by_tray.clone();
             let store_closed = store.clone();
             cx.on_window_closed(move |cx, win_id| {
                 let mut guard = main_win_closed.borrow_mut();
                 if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
                     *guard = None;
                     system::SystemManager::set_window_focused(false);
+                    if !*reopening_closed.borrow() {
+                        ui::app_lock::lock(&store_closed, cx);
+                    }
                 }
                 drop(guard);
 
@@ -628,7 +718,8 @@ fn main() {
                     return;
                 }
 
-                let keep_in_tray = store_closed.read(cx).shell_settings.minimize_to_tray
+                let keep_in_tray = (hidden_closed.get()
+                    || store_closed.read(cx).shell_settings.minimize_to_tray)
                     && system::SystemManager::tray_available();
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
                     let had_sync = api::force_stop_sync_now();
@@ -681,18 +772,71 @@ fn main() {
             .detach();
         }
 
-        open_main_window(
-            store.clone(),
-            &boot_win,
-            app_icon.clone(),
-            main_win.clone(),
-            reopening_main.clone(),
-            cx,
-        );
-        cx.activate(true);
+        let start_minimized = store.read(cx).shell_settings.start_minimized
+            && !selftest::is_headless_self_test();
+        if start_minimized && boot_win.has_saved_session {
+            system::SystemManager::set_window_focused(false);
+            hidden_by_tray.set(true);
+            // DBus và Shell_NotifyIcon đăng ký bất đồng bộ. Không chặn luồng giao diện.
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                for _ in 0..20 {
+                    if system::SystemManager::tray_available() || !hidden_by_tray.get() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(50))
+                        .await;
+                }
+                let stay_hidden = system::should_start_hidden(
+                    start_minimized,
+                    boot_win.has_saved_session,
+                    system::SystemManager::tray_available(),
+                );
+                if hidden_by_tray.get() && !stay_hidden {
+                    store.update(cx, |_, cx| cx.emit(app::AppEvent::FocusMainWindow));
+                }
+            })
+            .detach();
+        } else {
+            open_main_window(
+                store.clone(),
+                &boot_win,
+                app_icon.clone(),
+                main_win.clone(),
+                reopening_main.clone(),
+                cx,
+            );
+            cx.activate(true);
+        }
     });
 
     drop(_tokio_guard);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn lavapipe_selects_only_native_or_unqualified_manifest() {
+    let dir = std::env::temp_dir().join(format!(
+        "zalux-lvp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let missing = dir.join("missing");
+    let dirs = [missing.to_str().unwrap(), dir.to_str().unwrap()];
+    let native = dir.join(format!("lvp_icd.{}.json", std::env::consts::ARCH));
+    let generic = dir.join("lvp_icd.json");
+    std::fs::write(dir.join("lvp_icd.other.json"), "{}").unwrap();
+    std::fs::write(dir.join("intel_icd.json"), "{}").unwrap();
+    assert_eq!(lavapipe_icd(&dirs), None);
+    std::fs::write(&generic, "{}").unwrap();
+    assert_eq!(lavapipe_icd(&dirs), Some(generic));
+    std::fs::write(&native, "{}").unwrap();
+    assert_eq!(lavapipe_icd(&dirs), Some(native));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(all(test, unix))]

@@ -7863,9 +7863,23 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
-    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng, đọc qua `bg_read_conn`).
+    /// Xoá entry cache hỏng trong `local_files` (#84): file rác/0-byte đã được ghi
+    /// chỉ mục trước đây sẽ được bỏ khỏi chỉ mục để `save_for_thread` tải lại.
+    pub fn delete_local_file_entry(&self, file_key: &str) {
+        if file_key.trim().is_empty() {
+            return;
+        }
+        let Ok(conn) = self.lock() else {
+            return;
+        };
+        let _ = conn.execute("DELETE FROM local_files WHERE file_key = ?1", [file_key]);
+    }
+
+    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng).
+    /// Ưu tiên `try_lock` trên `bg_read_conn` để không bao giờ bị kẹt chờ tác vụ nền nặng
+    /// (vd `backfill_cached_sender_names`), fallback sang `read_conn` (bảng `local_files` nhỏ, < 1ms).
     pub fn list_local_files(&self) -> Vec<LocalFileRow> {
-        self.with_bg_read(|conn| {
+        let query = |conn: &rusqlite::Connection| -> Vec<LocalFileRow> {
             let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT file_key, thread_id, msg_id, kind, file_name, local_path, size_bytes, downloaded_at, last_accessed_at
                  FROM local_files ORDER BY downloaded_at DESC",
@@ -7888,8 +7902,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return Vec::new();
             };
             rows.flatten().collect()
-        })
-        .unwrap_or_default()
+        };
+        if let Ok(bg) = self.bg_read_conn.try_lock() {
+            if let Some(bc) = bg.as_ref() {
+                return query(bc);
+            }
+        }
+        self.with_read(query).unwrap_or_default()
     }
 
     /// Xoá chỉ mục tệp cục bộ theo danh sách hội thoại + phạm vi (`None` = tất cả,

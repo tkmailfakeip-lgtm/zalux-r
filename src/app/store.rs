@@ -22,6 +22,7 @@ pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
 pub struct AppStore {
+    pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
     pub logged_in: bool,
@@ -33,6 +34,9 @@ pub struct AppStore {
     pub qr_busy: bool,
     pub qr_name: String,
     pub qr_avatar: String,
+    /// Số lần UI tự động lấy lại mã QR liên tiếp do `expired` (#79).
+    /// Reset khi có tiến trình thật (scanned/confirmed) hoặc người dùng bấm thủ công.
+    pub qr_auto_retries: u8,
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
@@ -249,6 +253,8 @@ pub struct AppStore {
     pub notifs_seen_ts: i64,
     pub notifs_read_ids: HashSet<String>,
     pub notifs_state_loaded: bool,
+    /// Các `thread_id` đang có tin chưa đọc nhắc tên mình (`@Tên` hoặc `@All`).
+    pub unread_mentions: HashSet<String>,
     pub saved_files: HashMap<String, String>,
     pub downloading_files: HashSet<String>,
     pub select_mode: bool,
@@ -293,6 +299,7 @@ impl AppStore {
         let sticker_recent = api::recent_stickers();
         let labels = api::cached_labels();
         Self {
+            app_lock: Default::default(),
             session_gen: api::current_session_gen(),
             logged_in: false,
             account: String::new(),
@@ -303,6 +310,7 @@ impl AppStore {
             qr_busy: false,
             qr_name: String::new(),
             qr_avatar: String::new(),
+            qr_auto_retries: 0,
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),
@@ -501,6 +509,7 @@ impl AppStore {
             notifs_seen_ts: 0,
             notifs_read_ids: HashSet::new(),
             notifs_state_loaded: false,
+            unread_mentions: HashSet::new(),
             saved_files: HashMap::new(),
             downloading_files: HashSet::new(),
             select_mode: false,
@@ -1047,6 +1056,7 @@ impl AppStore {
         self.notifs_seen_ts = 0;
         self.notifs_read_ids.clear();
         self.notifs_state_loaded = false;
+        self.unread_mentions.clear();
         self.hidden_msgs_cache.clear();
         self.recalled_msgs.clear();
         self.recalled_total = 0;
@@ -1414,6 +1424,10 @@ impl AppStore {
     }
 
     pub fn emit_incoming_call_window(&mut self, cx: &mut Context<Self>) {
+        if self.app_lock.locked() {
+            cx.emit(AppEvent::SyncIncomingCallWindow(None));
+            return;
+        }
         let popup = if let Some(c) = self.call_state.as_ref().filter(|c| c.state == "incoming") {
             let quick_replies = if self.shell_settings.quick_reply_enabled {
                 self.shell_settings.quick_replies.clone()
@@ -1468,6 +1482,83 @@ impl AppStore {
         };
         cx.emit(AppEvent::SyncActiveCallWindow(snap));
     }
+
+    /// Kiểm tra hội thoại có tin chưa đọc đang nhắc tên mình (`@Tên` hoặc `@All`) hay không.
+    pub fn thread_has_unread_mention(&self, thread: &api::Thread) -> bool {
+        if thread.unread == 0 {
+            return false;
+        }
+        if self.unread_mentions.contains(&thread.id) {
+            return true;
+        }
+        let my_name = if !self.me.name.trim().is_empty() {
+            self.me.name.trim()
+        } else {
+            self.account.trim()
+        };
+        text_mentions_me(&thread.last, my_name, thread.group)
+    }
+}
+
+/// Kiểm tra chuỗi văn bản (hoặc preview tin cuối) có chứa `@<tên mình>` hay `@All` hay không.
+/// Yêu cầu trước ký tự `@` là đầu chuỗi hoặc không phải chữ/số để tránh nhận nhầm email (`a@b.com`).
+pub fn text_mentions_me(text: &str, my_name: &str, is_group: bool) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    let text_lower = text.to_lowercase();
+    let name_lower = my_name.trim().to_lowercase();
+    let mut targets: Vec<&str> = Vec::with_capacity(3);
+    if !name_lower.is_empty() {
+        targets.push(name_lower.as_str());
+    }
+    if is_group {
+        targets.push("all");
+        targets.push("mọi người");
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    for (at_idx, _) in text_lower.match_indices('@') {
+        let prev_ok = text_lower[..at_idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if !prev_ok {
+            continue;
+        }
+        let after = &text_lower[at_idx + 1..];
+        for target in &targets {
+            if let Some(rest) = after.strip_prefix(target) {
+                let next_ok = rest.chars().next().is_none_or(|c| !c.is_alphanumeric());
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Kiểm tra một tin nhắn đến có nhắc tên tài khoản hiện tại hay không
+/// (ưu tiên mảng `mentions` chuẩn Zalo theo `uid` / `"-1"` `@All`, fallback theo văn bản `@Tên`).
+pub fn message_mentions_me(
+    m: &api::Message,
+    my_uid: &str,
+    my_name: &str,
+    is_group: bool,
+) -> bool {
+    if m.mine || m.kind == "chat.undo" {
+        return false;
+    }
+    let uid = my_uid.trim();
+    if m.mentions.iter().any(|sp| {
+        let su = sp.uid.trim();
+        (!uid.is_empty() && su == uid) || (is_group && su == "-1")
+    }) {
+        return true;
+    }
+    text_mentions_me(&m.text, my_name, is_group)
 }
 
 // ---------------------------------------------------------------------------
@@ -1780,5 +1871,38 @@ mod draft_tests {
         assert!(s.peek_hovered_tid.is_none());
         assert!(!s.peek_timer_running);
         assert!(!s.unread_peek_open);
+    }
+
+    #[test]
+    fn detects_unread_mentions_by_uid_all_and_text_without_email_false_positives() {
+        let mut msg_uid = api::Message {
+            text: "vào xem gấp".into(),
+            mentions: vec![api::MentionSpan {
+                uid: "1001".into(),
+                pos: 0,
+                len: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(message_mentions_me(&msg_uid, "1001", "Nguyễn Quang Tâm", true));
+        assert!(!message_mentions_me(&msg_uid, "9999", "Nguyễn Quang Tâm", true));
+        msg_uid.mine = true;
+        assert!(!message_mentions_me(&msg_uid, "1001", "Nguyễn Quang Tâm", true));
+
+        let msg_all = api::Message {
+            text: "@All họp lúc 9h".into(),
+            mentions: vec![api::MentionSpan {
+                uid: "-1".into(),
+                pos: 0,
+                len: 4,
+            }],
+            ..Default::default()
+        };
+        assert!(message_mentions_me(&msg_all, "1001", "Tâm", true));
+        assert!(!message_mentions_me(&msg_all, "1001", "Tâm", false));
+
+        assert!(text_mentions_me("@Nguyễn Quang Tâm trả lời nhé", "Nguyễn Quang Tâm", true));
+        assert!(!text_mentions_me("mail@all.com là email", "Tâm", true));
+        assert!(!text_mentions_me("test@nguyễn quang tâm", "Nguyễn Quang Tâm", true));
     }
 }

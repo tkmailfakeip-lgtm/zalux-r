@@ -25,7 +25,8 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
     Enter, Escape, Indent, IndentInline, InlineToken, InlineTokenContext, InputContent, InputEvent,
-    MoveDown, MoveUp, RopeExt as _, TextDecoration, Textarea, TextareaState,
+    MoveDown, MoveUp, Outdent, OutdentInline, RopeExt as _, TextDecoration, Textarea,
+    TextareaState,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -856,6 +857,9 @@ impl ComposerView {
                             }
                         });
                         chat_actions::send_text_now(store_in.clone(), cx);
+                    } else {
+                        // Textarea đã chèn '\n' → nối bullet/numbered cùng cấp hoặc thoát list.
+                        this.continue_list_after_newline(window, cx);
                     }
                 }
                 InputEvent::Focus | InputEvent::Blur => {
@@ -1136,6 +1140,95 @@ impl ComposerView {
         sync_editor_decorations(store, input, cx);
     }
 
+    /// Tab / Shift+Tab trên dòng bullet/numbered: tăng/giảm depth thụt lề.
+    /// Trả `true` nếu dòng hiện tại thuộc list (đã xử lý — caller chặn event),
+    /// `false` nếu không phải dòng list (caller propagate hành vi cũ).
+    fn indent_current_list_line(
+        &self,
+        delta: i8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sel = self.draft_input.read(cx).selected_range();
+        let is_list_line = {
+            let s = self.store.read(cx);
+            let caret = crate::app::types::clamp_char_boundary(&s.draft, sel.start.min(sel.end));
+            let line_idx = s.draft[..caret]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            s.composer_fmt.line_lists.contains_key(&line_idx)
+        };
+        if !is_list_line {
+            return false;
+        }
+        let job = self.store.update(cx, |s, cx| {
+            let cur = s.draft.clone();
+            s.composer_fmt
+                .adjust_line_list_depth_in_text(&cur, sel.clone(), delta)
+                .map(|(updated, nsel)| {
+                    s.draft = updated.clone();
+                    s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                    s.sync_active_draft(chat_actions::now_ms());
+                    cx.notify();
+                    (updated, nsel)
+                })
+        });
+        if let Some((new_text, new_sel)) = job {
+            self.draft_input.update(cx, |ed, cx| {
+                ed.set_value(new_text, window, cx);
+                ed.set_selected_range(new_sel, cx);
+                ed.focus(window, cx);
+            });
+            sync_editor_decorations(&self.store, &self.draft_input, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sau khi Textarea chèn `'\n'` (Enter/Shift+Enter): nối bullet/numbered cùng cấp
+    /// cho dòng mới hoặc thoát list nếu item rỗng. Trả `true` nếu đã chỉnh sửa draft.
+    fn continue_list_after_newline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let caret = {
+            let inp = self.draft_input.read(cx);
+            let sel = inp.selected_range();
+            crate::app::types::clamp_char_boundary(&inp.value(), sel.start.min(sel.end))
+        };
+        let value = self.draft_input.read(cx).value().to_string();
+        let job = self.store.update(cx, |s, cx| {
+            let out = s.composer_fmt.continue_list_after_newline(&value, caret);
+            if let Some((text, new_caret)) = out {
+                s.draft = text.clone();
+                if s.composer_fmt_open || s.composer_fmt.has_any() {
+                    s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&text);
+                } else {
+                    s.rich_styles_json = None;
+                }
+                s.sync_active_draft(chat_actions::now_ms());
+                cx.notify();
+                Some((text, new_caret))
+            } else {
+                None
+            }
+        });
+        if let Some((new_text, new_caret)) = job {
+            self.draft_input.update(cx, |ed, cx| {
+                ed.set_value(new_text, window, cx);
+                ed.set_selected_range(new_caret..new_caret, cx);
+                ed.focus(window, cx);
+            });
+            sync_editor_decorations(&self.store, &self.draft_input, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     fn toggle_fmt_list(
         store: &Entity<AppStore>,
         input: &Entity<TextareaState>,
@@ -1215,8 +1308,17 @@ impl ComposerView {
 
         // Tab thường bị focus-traversal xử lý ở tầng window (không luôn đi qua action IndentInline):
         // chặn bằng `window.prevent_default()` + `stop_propagation()` ngay khi popup `@mention` đang mở.
-        if !ctrl && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("tab") {
+        if !ctrl && !mods.alt && key.eq_ignore_ascii_case("tab") {
             if self.try_accept_active_mention(window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            // Bullet/numbered list: Tab tăng depth thụt lề (0..=4), Shift+Tab giảm —
+            // wire encode `ind_{depth+1}` (tương thích Zalo). Không phải dòng list
+            // thì propagate hành vi cũ (gpui indent 2 space / focus-traversal).
+            let delta: i8 = if mods.shift { -1 } else { 1 };
+            if self.indent_current_list_line(delta, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -2729,10 +2831,30 @@ impl Render for ComposerView {
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 if this.try_accept_active_mention(window, cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                // Tab đã bind sẵn `IndentInline` trong Textarea; phải xử lý list depth
+                // ở đây vì action chạy trước raw `capture_key_down`.
+                if this.indent_current_list_line(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                if this.indent_current_list_line(-1, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &Indent, window, cx| {
                 if this.try_accept_active_mention(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.indent_current_list_line(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Outdent, window, cx| {
+                if this.indent_current_list_line(-1, window, cx) {
                     cx.stop_propagation();
                 }
             }))
