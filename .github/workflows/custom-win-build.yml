@@ -59,7 +59,7 @@ jobs:
           cargo build --release --bin zalux-r
           cargo test --release --bin zalux-r mcp::tests
           cargo test --release --bin zalux-r ui::menu::tests
-          cargo test --release --bin zalux-r app::chat_actions::tests
+          cargo test --release --bin zalux-r app::chat_actions::mention_tests
           cargo test --release -p zalo-app media::tests::next_available_download_path_increments_on_collision
           cargo clippy --release --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
       - uses: actions/upload-artifact@v4

@@ -143,6 +143,8 @@ pub(crate) fn snapshot_react_profiles() -> HashMap<String, api::UserMini> {
 pub struct MenuCtx {
     pub mine: bool,
     pub system: bool,
+    pub recalled: bool,
+    pub send_locked: bool,
     pub group: bool,
     pub oa: bool,
     pub pending: bool,
@@ -164,7 +166,7 @@ pub struct MediaMenu {
 }
 
 /// Mục menu chuột phải tin nhắn:
-/// - Giữ `forward` (Chuyển tiếp) ngay menu chính để không phụ thuộc nút hover nổi.
+/// - Đặt `reply` (Trả lời) ngay đầu menu chính và giữ `forward` (Chuyển tiếp) bên dưới để thao tác trực tiếp từ chuột phải.
 /// - Đưa `hidemsg` (Ẩn tin nhắn — thao tác dùng thường xuyên) xuống đáy menu chính;
 ///   đẩy `delete` (Xóa chỉ ở phía tôi) vào submenu "Tuỳ chọn khác" để tránh bấm nhầm.
 pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
@@ -175,7 +177,11 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         }
         return out;
     }
-    let mut out = vec!["copy"];
+    let mut out = Vec::new();
+    if !ctx.oa && !ctx.pending && !ctx.recalled && !ctx.send_locked {
+        out.push("reply");
+    }
+    out.push("copy");
     if !ctx.oa {
         out.push("forward");
     }
@@ -620,6 +626,8 @@ pub fn render_message_menu(
         let ctx = MenuCtx {
             mine: m.mine,
             system: crate::ui::rows::is_system(&m),
+            recalled: m.kind == "recall" || m.kind == "chat.undo",
+            send_locked: s.is_active_group_send_locked(),
             group: is_group,
             oa: thread.as_ref().map(|t| t.oa).unwrap_or(false),
             pending: m.pending,
@@ -3469,15 +3477,14 @@ mod tests {
         };
         let items = menu_items(&ctx);
         for req in [
-            "copy", "forward", "select", "pin", "star", "detail", "more", "hidemsg",
+            "reply", "copy", "forward", "select", "pin", "star", "detail", "more", "hidemsg",
         ] {
             assert!(items.contains(&req), "missing {req}");
         }
+        assert_eq!(items.first().copied(), Some("reply"));
         assert_eq!(items.last().copied(), Some("hidemsg"));
         assert!(!items.contains(&"delete"), "delete moved to more submenu");
-        for dedup in ["reply", "react"] {
-            assert!(!items.contains(&dedup), "should not duplicate {dedup}");
-        }
+        assert!(!items.contains(&"react"), "should not duplicate react");
         let more = more_items(&ctx);
         assert!(more.contains(&"remind"));
         assert!(more.contains(&"trashmsg"));
@@ -3491,11 +3498,26 @@ mod tests {
             has_ids: true,
             ..Default::default()
         };
+        assert!(!menu_items(&oa_ctx).contains(&"reply"));
         assert!(!menu_items(&oa_ctx).contains(&"pin"));
         assert!(!menu_items(&oa_ctx).contains(&"forward"));
         assert!(menu_items(&oa_ctx).contains(&"hidemsg"));
         assert!(more_items(&oa_ctx).contains(&"delete"));
         assert!(!more_items(&oa_ctx).contains(&"recall"));
+
+        let recalled_ctx = MenuCtx {
+            recalled: true,
+            has_ids: true,
+            ..Default::default()
+        };
+        assert!(!menu_items(&recalled_ctx).contains(&"reply"));
+
+        let locked_ctx = MenuCtx {
+            send_locked: true,
+            has_ids: true,
+            ..Default::default()
+        };
+        assert!(!menu_items(&locked_ctx).contains(&"reply"));
 
         let sys_ctx = MenuCtx {
             system: true,
@@ -3537,13 +3559,14 @@ mod tests {
         assert!(album_items.contains(&"download_image"));
         assert!(album_items.contains(&"save"));
 
-        // Tin nhắn đang chờ gửi (`pending = true`) không hiển thị "Ẩn tin nhắn" / "Xóa" / "Thu hồi".
+        // Tin nhắn đang chờ gửi (`pending = true`) không hiển thị "Trả lời" / "Ẩn tin nhắn" / "Xóa" / "Thu hồi".
         let pending_ctx = MenuCtx {
             mine: true,
             pending: true,
             has_ids: false,
             ..Default::default()
         };
+        assert!(!menu_items(&pending_ctx).contains(&"reply"));
         assert!(!menu_items(&pending_ctx).contains(&"hidemsg"));
         assert!(!more_items(&pending_ctx).contains(&"delete"));
         assert!(!more_items(&pending_ctx).contains(&"recall"));

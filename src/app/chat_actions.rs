@@ -6239,7 +6239,16 @@ pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         }
         let Some(m) = msg_at(s, idx) else { return };
-        if m.text.trim().is_empty() && m.attachment.is_none() && m.sticker.is_none() {
+        if m.kind == "recall" || m.kind == "chat.undo" {
+            return;
+        }
+        if m.text.trim().is_empty()
+            && m.attachment.is_none()
+            && m.sticker.is_none()
+            && m.rich.is_none()
+            && m.rtf.is_none()
+            && m.raw.trim().is_empty()
+        {
             return;
         }
         s.sticker_open = false;
