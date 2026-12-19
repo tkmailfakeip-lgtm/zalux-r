@@ -11,9 +11,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, Hsla,
-    MouseButton, SharedString, Window, div, px,
+    MouseButton, SharedString, Window, div,
 };
 
 use crate::api;
@@ -70,8 +71,8 @@ pub fn clamp_submenu_pos(
 
 fn live_viewport(store: &AppStore, window: &Window) -> (f64, f64) {
     let sz = window.viewport_size();
-    let vw = f32::from(sz.width) as f64;
-    let vh = f32::from(sz.height) as f64;
+    let vw = logical(sz.width) as f64;
+    let vh = logical(sz.height) as f64;
     if vw > 100.0 && vh > 100.0 {
         (vw, vh)
     } else if store.viewport.0 > 100.0 && store.viewport.1 > 100.0 {
@@ -1732,17 +1733,34 @@ pub fn render_side_context_menu(
             msg_id,
             cli_id,
             ts,
+            from_lightbox,
             ..
         } => {
             let mut cnt = 0usize;
             if !msg_id.is_empty() || !cli_id.is_empty() || *ts > 0 {
                 cnt += 1;
             }
+            if *from_lightbox {
+                // Trả lời nhanh ngay trong lightbox + xoay ảnh 90° (xoay cũng có nút trên thanh công cụ).
+                let reply_found = {
+                    let s = store.read(cx);
+                    s.messages.iter().any(|m| {
+                        (!msg_id.is_empty() && m.id == *msg_id)
+                            || (!cli_id.is_empty() && m.cli_id == *cli_id)
+                    })
+                };
+                if reply_found {
+                    cnt += 1;
+                }
+                if *kind == SideMediaKind::Photo {
+                    cnt += 1;
+                }
+            }
             if !url.is_empty() {
                 cnt += 1; // Sao chép ảnh / Sao chép liên kết
             }
             if !url.is_empty() || !msg_id.is_empty() || !cli_id.is_empty() {
-                cnt += 1; // Lưu vào Cloud
+                cnt += 2; // Chuyển tiếp + Lưu vào Cloud
             }
             if *kind != SideMediaKind::Link && !url.is_empty() {
                 cnt += 1; // Tải ảnh về… / Lưu về máy…
@@ -2033,6 +2051,62 @@ pub fn render_side_context_menu(
                         chat_actions::jump_to(st_jump.clone(), mid_j.clone(), cid_j.clone(), ts, cx);
                     },
                 ));
+            }
+
+            // 1b. Trả lời nhanh ngay trong lightbox (chỉ từ lightbox, khi tìm thấy tin gốc trong bộ nhớ)
+            if from_lightbox {
+                let found_msg = {
+                    let s = store.read(cx);
+                    s.messages
+                        .iter()
+                        .find(|m| {
+                            (!msg_id.is_empty() && m.id == msg_id)
+                                || (!cli_id.is_empty() && m.cli_id == cli_id)
+                        })
+                        .cloned()
+                };
+                if let Some(target_msg) = found_msg {
+                    let st_reply = store.clone();
+                    panel = panel.child(ctx_row(
+                        "sctx-media-reply",
+                        IconKind::Reply,
+                        t(lang, "Trả lời", "Reply"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_side_menu(&st_reply, cx);
+                            st_reply.update(cx, |s, cx| {
+                                s.reply_to = Some(target_msg.clone());
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+
+                // 1c. Xoay ảnh 90° (chỉ ảnh, từ menu chuột phải thay nút trên thanh công cụ)
+                if kind == SideMediaKind::Photo {
+                    let st_rot = store.clone();
+                    panel = panel.child(ctx_row(
+                        "sctx-media-rotate",
+                        IconKind::RotateCw,
+                        t(lang, "Xoay 90°", "Rotate 90°"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_side_menu(&st_rot, cx);
+                            st_rot.update(cx, |s, cx| {
+                                s.lightbox_rotate_request = true;
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
             }
 
             // 2. Sao chép ảnh (với ảnh) hoặc Sao chép liên kết (với video/tệp/link)

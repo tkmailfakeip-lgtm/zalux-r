@@ -14,6 +14,7 @@ pub mod store;
 pub mod types;
 pub mod updater_actions;
 pub mod video_player;
+pub mod wallpaper;
 
 use std::future::Future;
 use std::path::Path;

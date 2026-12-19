@@ -1,17 +1,18 @@
-//! Màn khoá ứng dụng (App Lock) — PIN 6 số + xác thực hệ điều hành.
+//! Màn khoá ứng dụng (App Lock) — PIN 4/6/8 số + xác thực hệ điều hành.
 use super::{
     icons::{icon, IconKind},
     theme::{self, hexa, Palette},
+    zoom::px,
 };
 use crate::app::{
-    app_lock::{self, IdleTimer, LockError, Mode, Outcome, DIGITS},
+    app_lock::{self, IdleTimer, LockError, Mode, Outcome},
     chat_actions, events, media_cache, spawn_bg, AppEvent, AppStore,
 };
 use crate::i18n::{t, Lang};
 use crate::system::auth::{NativeAuth, SystemAuth};
 use gpui::prelude::*;
 use gpui::{
-    div, ease_out_quint, img, linear_color_stop, linear_gradient, point, px, Animation,
+    div, ease_out_quint, img, linear_color_stop, linear_gradient, point, Animation,
     AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Div, ElementId, Entity, FocusHandle,
     FontWeight, ImageSource, ObjectFit, SharedString, Stateful, Window,
 };
@@ -277,9 +278,16 @@ fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
             "escape" if !l.locked() => l.enter(Mode::Ready),
             "backspace" => {
                 l.input.pop();
+                l.max_shake_seq = 0;
             }
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && l.input.len() < DIGITS => {
-                l.input.push_str(k)
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => {
+                if l.input.len() < app_lock::MAX_PIN {
+                    l.input.push_str(k);
+                    l.max_shake_seq = 0;
+                } else {
+                    // Đã đủ 8 số: tăng nhịp rung mỗi lần gõ thêm.
+                    l.max_shake_seq = l.max_shake_seq.wrapping_add(1).max(1);
+                }
             }
             _ => return,
         }
@@ -323,8 +331,8 @@ pub fn render(
             t(lang, "Tạo mã PIN", "Create a PIN"),
             t(
                 lang,
-                "Chọn mã PIN gồm 6 chữ số để bảo vệ ứng dụng trên thiết bị này.",
-                "Choose a 6-digit PIN to protect this app on this device.",
+                "Chọn mã PIN gồm 4, 6 hoặc 8 chữ số để bảo vệ ứng dụng trên thiết bị này.",
+                "Choose a 4, 6 or 8-digit PIN to protect this app on this device.",
             ),
         ),
         Mode::Confirm => (
@@ -375,8 +383,8 @@ pub fn render(
             t(lang, "Zalux đã khoá", "Zalux is locked"),
             t(
                 lang,
-                "Nhập mã PIN 6 chữ số để tiếp tục sử dụng.",
-                "Enter your 6-digit PIN to continue.",
+                "Nhập mã PIN để tiếp tục sử dụng.",
+                "Enter your PIN to continue.",
             ),
         ),
     };
@@ -487,6 +495,7 @@ pub fn render(
     let mut card = div()
         .id("al-card")
         .relative()
+        .flex_shrink_0()
         .w_full()
         .max_w(px(404.0))
         .rounded(px(24.0))
@@ -527,18 +536,11 @@ pub fn render(
         );
 
     if is_pin_mode {
-        // 6 chấm PIN: chấm đã nhập phóng nhẹ kiểu pop, hàng chấm rung khi sai.
-        let mut dots_row = div()
-            .mt(px(10.0))
-            .h(px(22.0))
-            .flex()
-            .items_center()
-            .gap(px(10.0));
-        for i in 0..DIGITS {
-            let filled = i < l.input.len();
-            let slot = div().size(px(22.0)).flex().items_center().justify_center();
-            if filled {
-                let dot = div()
+        // Khung 4 → 6 → 8 chấm theo số đã gõ; ô mới mở rộng từ 0, chấm pop, hàng rung khi sai.
+        let mut dots_row = div().mt(px(10.0)).h(px(22.0)).flex().items_center();
+        for i in 0..app_lock::pin_frame(l.input.len()) {
+            let inner: AnyElement = if i < l.input.len() {
+                div()
                     .rounded_full()
                     .bg(pal.accent)
                     .with_animation(
@@ -548,18 +550,35 @@ pub fn render(
                             let sz = 14.0 * (0.62 + 0.38 * d).clamp(0.5, 1.10);
                             el.size(px(sz)).opacity(d.clamp(0.0, 1.0))
                         },
-                    );
-                dots_row = dots_row.child(slot.child(dot));
+                    )
+                    .into_any_element()
             } else {
-                dots_row = dots_row.child(slot.child(
-                    div()
-                        .size(px(14.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(pal.border_strong)
-                        .bg(gpui::transparent_black()),
-                ));
-            }
+                div()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(gpui::transparent_black())
+                    .into_any_element()
+            };
+            // Ô rộng 32px = ô 22px + khoảng cách 10px của bản cũ.
+            let slot = div()
+                .w(px(32.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(inner);
+            dots_row = if i < app_lock::PIN_LENGTHS[0] {
+                dots_row.child(slot)
+            } else {
+                dots_row.child(slot.with_animation(
+                    ("al-slot", i),
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    |el, d| el.w(px(32.0 * d)).opacity(d),
+                ))
+            };
         }
         let dots_row: AnyElement = if l.error.is_some() {
             dots_row
@@ -568,6 +587,17 @@ pub fn render(
                     Animation::new(Duration::from_millis(340)).with_easing(|d: f32| d),
                     |el, d| {
                         let dx = (d * 4.0 * std::f32::consts::PI).sin() * 9.0 * (1.0 - d);
+                        el.ml(px(dx))
+                    },
+                )
+                .into_any_element()
+        } else if l.max_shake_seq > 0 {
+            dots_row
+                .with_animation(
+                    ("al-max-shake", l.max_shake_seq),
+                    Animation::new(Duration::from_millis(240)).with_easing(|d: f32| d),
+                    |el, d| {
+                        let dx = (d * 3.0 * std::f32::consts::PI).sin() * 7.5 * (1.0 - d);
                         el.ml(px(dx))
                     },
                 )
@@ -637,15 +667,20 @@ pub fn render(
                 .into_any_element()
         } else {
             let hint = match mode {
-                Mode::Create | Mode::Confirm => t(
+                Mode::Create => t(
                     lang,
-                    "Mã PIN gồm đúng 6 chữ số.",
-                    "Your PIN has exactly 6 digits.",
+                    "Nhập 4, 6 hoặc 8 chữ số rồi bấm ✓.",
+                    "Enter 4, 6 or 8 digits, then press ✓.",
+                ),
+                Mode::Confirm => t(
+                    lang,
+                    "Nhập lại đúng mã PIN rồi bấm ✓.",
+                    "Re-enter the same PIN, then press ✓.",
                 ),
                 _ => t(
                     lang,
-                    "Nhập đủ 6 chữ số để tiếp tục.",
-                    "Enter all 6 digits to continue.",
+                    "Nhập PIN rồi bấm ✓ để tiếp tục.",
+                    "Enter your PIN, then press ✓ to continue.",
                 ),
             };
             div()
@@ -700,7 +735,7 @@ pub fn render(
             pal,
             interactive,
         );
-        let can_submit = interactive && l.input.len() == DIGITS;
+        let can_submit = interactive && app_lock::pin_complete(l.input.len());
         let confirm_key = pad_key(
             store,
             "enter",
@@ -1098,16 +1133,26 @@ pub fn render(
         )
         .child(
             div()
+                .id("app-lock-scroll")
                 .relative()
                 .size_full()
+                .overflow_y_scroll()
                 .px(px(16.0))
                 .py(px(8.0))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .child(card)
-                .child(trust_hint),
+                .child(
+                    div()
+                        .my_auto()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(card)
+                        .child(trust_hint),
+                ),
         )
         .into_any_element()
 }

@@ -9,9 +9,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, ImageSource, MouseButton, ObjectFit,
-    SharedString, Window, div, img, linear_color_stop, linear_gradient, px,
+    SharedString, Window, div, img, linear_color_stop, linear_gradient,
 };
 use zalo_app::rich::{
     RichBlock, RichGreeting, RichInline, RichMessage, RichSource, banner_for_theme, fallback_image,
@@ -587,8 +588,8 @@ pub fn render_rich_card(
                     return;
                 }
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = b_rctx.clone();
                 st_rctx.update(cx, |s, cx| {
                     let tid = s.active.clone().unwrap_or_default();
@@ -987,8 +988,8 @@ fn render_rich_block(
                         return;
                     }
                     cx.stop_propagation();
-                    let x = f32::from(ev.position.x) as f64;
-                    let y = f32::from(ev.position.y) as f64;
+                    let x = logical(ev.position.x) as f64;
+                    let y = logical(ev.position.y) as f64;
                     let u = u_rctx.clone();
                     st_rctx.update(cx, |s, cx| {
                         let tid = s.active.clone().unwrap_or_default();

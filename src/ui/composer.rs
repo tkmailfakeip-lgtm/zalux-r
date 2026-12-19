@@ -16,11 +16,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, ClipboardEntry, Context, Entity, Focusable as _,
     FontStyle, FontWeight, HighlightStyle, ImageSource, KeyDownEvent, MouseButton, ObjectFit,
     Render, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window, div, img,
-    linear_color_stop, linear_gradient, point, px,
+    linear_color_stop, linear_gradient, point,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
@@ -603,6 +604,7 @@ fn compute_mention_candidates(
     draft: &str,
     is_group: bool,
     group_members: &[api::GroupMember],
+    aliases: &std::collections::HashMap<String, String>,
 ) -> Option<(usize, String, bool, Vec<api::GroupMember>)> {
     if !is_group {
         return None;
@@ -615,34 +617,49 @@ fn compute_mention_candidates(
         || "mọi người".contains(&ql)
         || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
 
+    // Khớp theo tên gốc hoặc alias; văn bản chèn là alias (giống Zalo gốc), không có alias thì tên gốc.
+    let alias_of = |m: &api::GroupMember| crate::app::store::alias_lookup(aliases, &m.uid, &m.global);
+    let matches = |s: &str| {
+        s.to_lowercase().contains(&ql) || (!q_ascii.is_empty() && fold_vi_ascii(s).contains(&q_ascii))
+    };
     let mut list: Vec<api::GroupMember> = group_members
         .iter()
         .filter(|m| !m.name.is_empty())
-        .filter(|m| {
-            ql.is_empty()
-                || m.name.to_lowercase().contains(&ql)
-                || (!q_ascii.is_empty() && fold_vi_ascii(&m.name).contains(&q_ascii))
-        })
+        .filter(|m| ql.is_empty() || matches(&m.name) || alias_of(m).is_some_and(matches))
         .cloned()
         .collect();
     // Ưu tiên tên bắt đầu bằng từ khoá lên đầu danh sách để bấm Tab/Enter chọn ngay kết quả sát nhất.
     if !ql.is_empty() {
-        list.sort_by_key(|m| {
-            let nl = m.name.to_lowercase();
-            let na = fold_vi_ascii(&m.name);
+        let rank = |s: &str| -> u8 {
+            let nl = s.to_lowercase();
+            let na = fold_vi_ascii(s);
             let starts = nl.starts_with(&ql) || (!q_ascii.is_empty() && na.starts_with(&q_ascii));
             let word_starts = nl.split_whitespace().any(|w| w.starts_with(&ql))
                 || (!q_ascii.is_empty() && na.split_whitespace().any(|w| w.starts_with(&q_ascii)));
             if starts {
-                0u8
+                0
             } else if word_starts {
-                1u8
+                1
             } else {
-                2u8
+                2
             }
+        };
+        list.sort_by_key(|m| {
+            let r = rank(&m.name);
+            alias_of(m).map_or(r, |a| r.min(rank(a)))
         });
     }
     list.truncate(7);
+    let list: Vec<api::GroupMember> = list
+        .into_iter()
+        .map(|m| match alias_of(&m) {
+            Some(a) => api::GroupMember {
+                name: a.to_string(),
+                ..m
+            },
+            None => m,
+        })
+        .collect();
     if !include_all && list.is_empty() {
         None
     } else {
@@ -659,7 +676,7 @@ fn sync_editor_decorations(
         let s = store.read(cx);
         let is_group = s.active_thread().map(|t| t.group).unwrap_or(false);
         let members = if is_group && s.active.as_deref() == Some(s.group_info.id.as_str()) {
-            s.group_info.members.clone()
+            crate::app::store::members_with_alias_names(&s.group_info.members, &s.user_aliases)
         } else {
             Vec::new()
         };
@@ -713,7 +730,8 @@ fn sync_composer_emoji_tokens(input: &Entity<TextareaState>, cx: &mut App) {
         }
         let text = ed.value().to_string();
         let sel = ed.selected_range();
-        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&text), sel);
+        let plain = crate::message_code::prose(&text);
+        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&plain), sel);
         let mut content = InputContent::new(text.clone());
         for (range, pos) in spans {
             if let Some(tok_text) = text.get(range.clone()) {
@@ -750,6 +768,9 @@ pub struct ComposerView {
     attach_menu_gen: u64,
     attach_menu_closed_at: Option<Instant>,
     suppress_change: bool,
+    /// Composer này thuộc cửa sổ lightbox riêng (true) hay cửa sổ chính (false):
+    /// chỉ xử lý ComposerInsertText/FocusComposer khi khớp `store.lightbox_in_window`.
+    in_lightbox_window: bool,
     mention_sel_idx: usize,
     mention_last_query: String,
     mention_dismissed_at: Option<usize>,
@@ -757,7 +778,7 @@ pub struct ComposerView {
 }
 
 impl ComposerView {
-    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>, in_lightbox_window: bool) -> Self {
         let (send_on_enter, lang, init_draft, fmt_open) = {
             let s = store.read(cx);
             (
@@ -872,8 +893,12 @@ impl ComposerView {
         subs.push(cx.subscribe_in(
             &store,
             window,
-            move |this, store, ev: &AppEvent, window, cx| match ev {
-                AppEvent::ComposerInsertText(text) => {
+            move |this, store, ev: &AppEvent, window, cx| {
+                // Hai ComposerView (chính + lightbox) cùng subscribe store: chỉ composer
+                // thuộc cửa sổ đang sở hữu picker/focus mới chèn emoji và nhận focus.
+                let active_window = this.in_lightbox_window == store.read(cx).lightbox_in_window;
+                match ev {
+                AppEvent::ComposerInsertText(text) if active_window => {
                     if store.read(cx).is_active_group_send_locked() {
                         return;
                     }
@@ -920,18 +945,20 @@ impl ComposerView {
                     this.suggest_kw_last = None;
                     cx.notify();
                 }
-                AppEvent::FocusComposer => {
+                AppEvent::FocusComposer if active_window => {
                     if !store.read(cx).is_active_group_send_locked() {
                         this.focus_draft(window, cx);
                     }
                 }
                 _ => {}
+                }
             },
         ));
 
         Self {
             store,
             draft_input,
+            in_lightbox_window,
             dismissed_picker_tab: None,
             show_symbols: false,
             suggested_stickers: Vec::new(),
@@ -958,12 +985,13 @@ impl ComposerView {
         cx: &App,
     ) -> Option<(String, usize, String, bool, Vec<api::GroupMember>)> {
         let draft = self.draft_input.read(cx).value().to_string();
-        let (is_group, members) = {
+        let (is_group, members, aliases) = {
             let s = self.store.read(cx);
             let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
-            (grp, s.group_info.members.clone())
+            (grp, s.group_info.members.clone(), s.user_aliases.clone())
         };
-        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members)?;
+        let (at, q, include_all, list) =
+            compute_mention_candidates(&draft, is_group, &members, &aliases)?;
         if self.mention_dismissed_at == Some(at) {
             return None;
         }
@@ -1122,6 +1150,26 @@ impl ComposerView {
         });
         sync_editor_decorations(&self.store, &self.draft_input, cx);
         cx.notify();
+    }
+
+    fn toggle_code(
+        store: &Entity<AppStore>,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if store.read(cx).is_active_group_send_locked() || input.read(cx).is_composing() {
+            return;
+        }
+        input.update(cx, |ed, cx| {
+            let text = ed.value();
+            let sel = ed.selected_range();
+            let (range, replacement, selection) = crate::message_code::toggle(&text, sel);
+            ed.set_selected_range(range, cx);
+            ed.replace(replacement, window, cx);
+            ed.set_selected_range(selection, cx);
+            ed.focus(window, cx);
+        });
     }
 
     fn apply_fmt_op(
@@ -1348,6 +1396,15 @@ impl ComposerView {
             }
         }
 
+        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !ev.is_held {
+                Self::toggle_code(&self.store, &self.draft_input, window, cx);
+            }
+            return;
+        }
+
         if ctrl && !mods.alt && !mods.shift {
             if key.eq_ignore_ascii_case("b") {
                 cx.stop_propagation();
@@ -1439,10 +1496,12 @@ impl ComposerView {
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.store.update(cx, |s, cx| {
-                            s.reply_to = None;
-                            cx.notify();
-                        });
+                        // Khung chính: X chỉ bỏ quote, giữ nháp. Lightbox: X bỏ luôn nháp.
+                        if this.in_lightbox_window {
+                            chat_actions::clear_reply_and_draft(this.store.clone(), cx);
+                        } else {
+                            chat_actions::cancel_reply_only(this.store.clone(), cx);
+                        }
                         this.focus_draft(window, cx);
                     }))
                     .child(icon(IconKind::Close, 14.0, pal.muted)),
@@ -1741,6 +1800,8 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
+            // `compute_mention_candidates` đã đổi `name` sang alias nếu có.
+            let label = m.name.clone();
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
@@ -1772,7 +1833,7 @@ impl ComposerView {
                 .child(render_avatar(
                     &self.store,
                     &m.avatar,
-                    &m.name,
+                    &label,
                     24.0,
                     false,
                     pal,
@@ -1786,7 +1847,7 @@ impl ComposerView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)
                         .truncate()
-                        .child(m.name.clone()),
+                        .child(label.clone()),
                 );
 
             if m.admin {
@@ -1972,7 +2033,7 @@ impl ComposerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let vw = f32::from(window.viewport_size().width);
+        let vw = logical(window.viewport_size().width);
         let max_stickers = if beside_emoji_picker {
             if vw > 100.0 && vw < 760.0 { 4 } else { 5 }
         } else if vw > 100.0 && vw < 580.0 {
@@ -2173,6 +2234,8 @@ impl ComposerView {
         let st_l1 = self.store.clone();
         let st_l2 = self.store.clone();
         let st_clr = self.store.clone();
+        let st_code = self.store.clone();
+        let in_code = self.draft_input.clone();
         let in_b = self.draft_input.clone();
         let in_i = self.draft_input.clone();
         let in_u = self.draft_input.clone();
@@ -2281,6 +2344,21 @@ impl ComposerView {
                     .child("S")
                     .into_any_element(),
                 Box::new(move |_, cx| Self::apply_fmt_op(&st_s, &in_s, FmtOp::ToggleStrike, cx)),
+            ))
+            .child(fmt_btn(
+                "fmt-code",
+                t(
+                    lang,
+                    "Mã nguồn (Ctrl+Shift+M). Chọn nhiều dòng để tạo khối mã.",
+                    "Code (Ctrl+Shift+M). Select multiple lines for a code block.",
+                ),
+                false,
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("</>")
+                    .into_any_element(),
+                Box::new(move |window, cx| Self::toggle_code(&st_code, &in_code, window, cx)),
             ))
             .child(sep())
             // Cỡ chữ định dạng văn bản: Nhỏ `A-` (`f_13`) / Lớn `A+` (`f_18`)
@@ -2562,14 +2640,24 @@ impl ComposerView {
                             .take()
                             .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(400))
                         {
+                            // Picker đang thuộc cửa sổ này thì đóng; đang thuộc cửa sổ kia
+                            // thì chuyển picker sang cửa sổ vừa bấm thay vì đóng mất.
+                            let owned_here = this.store.read(cx).picker_in_lightbox
+                                == this.in_lightbox_window;
                             this.store.update(cx, |s, cx| {
-                                if s.sticker_open {
+                                s.picker_in_lightbox = this.in_lightbox_window;
+                                if owned_here && s.sticker_open {
                                     s.sticker_open = false;
-                                    cx.notify();
                                 }
+                                cx.notify();
                             });
                         } else {
                             let cur_tab = this.store.read(cx).pick_tab;
+                            // Gắn picker vào đúng cửa sổ đang mở nó (chính hay lightbox).
+                            this.store.update(cx, |s, cx| {
+                                s.picker_in_lightbox = this.in_lightbox_window;
+                                cx.notify();
+                            });
                             media_actions::open_picker(this.store.clone(), cur_tab, cx);
                         }
                     }))
@@ -2769,7 +2857,9 @@ impl Render for ComposerView {
         }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members);
+        let mention_aliases = self.store.read(cx).user_aliases.clone();
+        let mention_ctx =
+            compute_mention_candidates(&draft, is_group, &group_members, &mention_aliases);
         if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
             if self.mention_last_query != query_key {
@@ -2798,6 +2888,7 @@ impl Render for ComposerView {
 
         let is_focused = self.draft_input.focus_handle(cx).is_focused(window);
 
+        let st_comp_hov = self.store.clone();
         let mut root = div()
             .id("composer-wrap")
             .relative()
@@ -2809,7 +2900,11 @@ impl Render for ComposerView {
             .px(px(16.0))
             .pt(px(4.0))
             .pb(px(12.0))
-            .bg(pal.chat_bg)
+            .on_hover(move |hovered, _, cx| {
+                if *hovered {
+                    crate::ui::bubbles::clear_msg_hover(&st_comp_hov, cx);
+                }
+            })
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             // Chặn trực tiếp GPUI actions của `Textarea` ở pha capture (giống `list_popup.rs`
             // trong `gpui-component`) để ↑/↓ đổi người, Tab/Enter chọn người mà KHÔNG gửi nhầm tin nhắn!
@@ -2908,10 +3003,16 @@ impl Render for ComposerView {
         let mut shell = div()
             .id("composer-shell")
             .w_full()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .rounded(px(16.0))
-            .bg(pal.composer_bg)
+            .bg(if super::wallpaper::visible(self.store.read(cx)) {
+                gpui::Hsla { a: 1.0, ..pal.composer_bg }
+            } else {
+                pal.composer_bg
+            })
             .border_1()
             .border_color(if is_focused {
                 if pal.is_dark {
@@ -3036,7 +3137,9 @@ impl Render for ComposerView {
                 }
                 // Chế độ Rich Text (`Aa`): giữ nguyên định dạng từ nguồn ngoài (HTML hoặc Markdown)
                 // thay vì dán chữ thuần làm mất in đậm/nghiêng/gạch chân/màu/danh sách.
-                if store_paste.read(cx).composer_fmt_open {
+                if store_paste.read(cx).composer_fmt_open
+                    && !plain_opt.as_deref().is_some_and(|v| !crate::message_code::spans(v).is_empty())
+                {
                     let parsed = crate::app::read_clipboard_html()
                         .and_then(|html| crate::app::types::parse_html_to_rich_paste(&html))
                         .or_else(|| {

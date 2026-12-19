@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui::{App, AsyncApp, Entity};
 
 use crate::api;
+use crate::app::types::GroupLinkPreviewState;
 use crate::app::{spawn_bg, AppStore};
 use crate::i18n::t;
 
@@ -837,6 +838,10 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
     let st_bg = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::friends_list_refresh(force).await }).await;
+        let aliases = spawn_bg(async { tokio::task::spawn_blocking(api::user_aliases).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         match res {
             Ok(Ok(list)) => {
                 st_bg.update(cx, |s, cx| {
@@ -856,6 +861,9 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
                                 }
                             }
                         }
+                    }
+                    if let Some(a) = aliases {
+                        s.set_user_aliases(a);
                     }
                     s.friends = list;
                     s.friends_loading = false;
@@ -1019,10 +1027,17 @@ pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
             (friends, inc, sent)
         })
         .await;
+        let aliases = spawn_bg(async { tokio::task::spawn_blocking(api::user_aliases).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         if let Ok((friends, inc, sent)) = res {
             store.update(cx, |s, cx| {
                 if !s.logged_in || s.session_gen != sess_gen {
                     return;
+                }
+                if let Some(a) = aliases {
+                    s.set_user_aliases(a);
                 }
                 if let Ok(list) = friends {
                     s.friends = list;
@@ -1599,6 +1614,199 @@ pub fn update_group_settings_now(
                     s.show_toast(e.to_string(), true, cx);
                 });
             }
+        }
+    })
+    .detach();
+}
+
+/// Mở URL từ bong bóng chat: link mời nhóm `zalo.me/g/...` hiện xem trước trong app (#122),
+/// mọi link khác mở bằng trình duyệt như trước.
+pub fn open_link(store: &Entity<AppStore>, url: &str, cx: &mut App) {
+    if api::group_invite_link_code(url).is_some() {
+        open_group_link_preview(store.clone(), url.to_string(), cx);
+    } else {
+        crate::app::open_external(url);
+    }
+}
+
+/// Mở hộp thoại xem trước nhóm từ link mời và nạp thông tin nhóm ở nền.
+pub fn open_group_link_preview(store: Entity<AppStore>, link: String, cx: &mut App) {
+    let sess_gen = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        s.session_gen
+    };
+    store.update(cx, |s, cx| {
+        s.group_link_preview = Some(GroupLinkPreviewState {
+            link: link.clone(),
+            loading: true,
+            joining: false,
+            info: None,
+            error: None,
+        });
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let link_bg = link.clone();
+        let res = spawn_bg(async move { api::group_link_info(&link_bg).await }).await;
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            if let Some(st) = s
+                .group_link_preview
+                .as_mut()
+                .filter(|st| st.link == link)
+            {
+                st.loading = false;
+                match res {
+                    Ok(Ok(info)) => st.info = Some(info),
+                    Ok(Err(e)) => st.error = Some(e),
+                    Err(e) => st.error = Some(e.to_string()),
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Tham gia nhóm từ hộp xem trước link mời; dịch mã lỗi server sang thông báo Vi/En.
+pub fn join_group_link_now(store: Entity<AppStore>, cx: &mut App) {
+    let prepared = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        s.group_link_preview
+            .as_ref()
+            .filter(|st| st.info.is_some() && !st.loading && !st.joining)
+            .map(|st| (s.session_gen, st.link.clone()))
+    };
+    let Some((sess_gen, link)) = prepared else {
+        return;
+    };
+    store.update(cx, |s, cx| {
+        if let Some(st) = s.group_link_preview.as_mut() {
+            st.joining = true;
+        }
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let link_bg = link.clone();
+        let res = spawn_bg(async move { api::join_group_by_link(&link_bg).await }).await;
+        let lang = lang_of(&store, cx);
+        let (code, transport_err): (i64, Option<String>) = match res {
+            Ok(Ok(code)) => (code, None),
+            Ok(Err(e)) => (-1, Some(e)),
+            Err(e) => (-1, Some(e.to_string())),
+        };
+        let (gid, global_id) = store
+            .read_with(cx, |s, _| {
+                s.group_link_preview.as_ref().and_then(|st| {
+                    st.info
+                        .as_ref()
+                        .map(|i| (i.group_id.clone(), i.global_id.clone()))
+                })
+            })
+            .unwrap_or_default();
+        store.update(cx, |s, cx| {
+            if s.session_gen == sess_gen {
+                if let Some(st) = s.group_link_preview.as_mut() {
+                    st.joining = false;
+                }
+            }
+            cx.notify();
+        });
+        match code {
+            0 => {
+                toast_async_if_sess(
+                    &store,
+                    sess_gen,
+                    t(lang, "Đã tham gia nhóm", "Joined group"),
+                    false,
+                    cx,
+                );
+                store.update(cx, |s, cx| {
+                    if s.session_gen == sess_gen {
+                        s.group_link_preview = None;
+                    }
+                    cx.notify();
+                });
+                crate::app::chat_actions::load_threads_async(store.clone(), cx).await;
+                let thread_exists = |want: &str, store: &Entity<AppStore>, cx: &AsyncApp| {
+                    !want.is_empty()
+                        && store.read_with(cx, |s, _| {
+                            s.logged_in
+                                && s.session_gen == sess_gen
+                                && s.threads.iter().any(|t| t.id == want)
+                        })
+                };
+                let mut open_gid = gid.clone();
+                if !thread_exists(&open_gid, &store, cx) {
+                    // groupId từ link có thể ở dạng globalId 32 ký tự trong khi thread
+                    // trong danh sách dùng uid số — giải mã rồi mới tìm để tự mở nhóm.
+                    let probe = if open_gid.is_empty() {
+                        global_id.clone()
+                    } else {
+                        open_gid.clone()
+                    };
+                    let looks_global = probe.len() == 32
+                        && probe
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                    if looks_global {
+                        let dec = spawn_bg(async move { api::decrypt_global_id(&probe).await }).await;
+                        if let Ok(uid) = dec {
+                            if !uid.is_empty() {
+                                open_gid = uid;
+                            }
+                        }
+                    }
+                }
+                if thread_exists(&open_gid, &store, cx) {
+                    cx.update(|cx| {
+                        crate::app::chat_actions::select_thread(store.clone(), open_gid, cx);
+                    });
+                }
+            }
+            178 => toast_async_if_sess(
+                &store,
+                sess_gen,
+                t(
+                    lang,
+                    "Bạn đã là thành viên của nhóm này",
+                    "You are already a member of this group",
+                ),
+                true,
+                cx,
+            ),
+            240 => toast_async_if_sess(
+                &store,
+                sess_gen,
+                t(
+                    lang,
+                    "Nhóm bật phê duyệt thành viên mới — quản trị viên cần duyệt yêu cầu của bạn",
+                    "This group requires member approval — an admin needs to approve your request",
+                ),
+                true,
+                cx,
+            ),
+            _ => toast_async_if_sess(
+                &store,
+                sess_gen,
+                transport_err.unwrap_or_else(|| {
+                    if lang.is_en() {
+                        format!("Could not join group (error {code})")
+                    } else {
+                        format!("Không thể tham gia nhóm (lỗi {code})")
+                    }
+                }),
+                true,
+                cx,
+            ),
         }
     })
     .detach();
@@ -2258,13 +2466,14 @@ pub fn toggle_thread_label_now(
 }
 
 pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
-    let (logged_in, sess_gen) = {
+    let (sess_gen, through_ts) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen)
+        if !s.logged_in {
+            return;
+        }
+        let ts = s.threads.iter().find(|t| t.id == tid).map_or(0, |t| t.last_ts);
+        (s.session_gen, ts)
     };
-    if !logged_in {
-        return;
-    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res = spawn_bg(async move { api::delete_conversation(&tid_bg).await }).await;
@@ -2275,10 +2484,8 @@ pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
                         return false;
                     }
                     let lang = s.lang();
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        s.active = None;
-                        s.messages.clear();
-                    }
+                    s.apply_deleted_history(&tid, through_ts);
+                    s.sync_unread_badge();
                     s.show_toast(
                         t(
                             lang,
@@ -2384,6 +2591,7 @@ pub fn set_alias_for_uid_now(
                     if !s.logged_in || s.session_gen != sess_gen {
                         return;
                     }
+                    s.patch_user_alias(&uid, &alias);
                     if !alias.is_empty() {
                         for th in s.threads.iter_mut() {
                             if th.id == uid && !th.group {

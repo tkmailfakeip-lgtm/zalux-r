@@ -18,11 +18,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
     Focusable, FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, img,
-    point, px, relative, uniform_list,
+    point, relative, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -337,6 +338,22 @@ pub fn build_sidebar_entries(
     }
 
     entries
+}
+
+/// Ghim hàng Người lạ ngay dưới các hội thoại ghim thường, phía trên luồng chưa ghim (#97).
+fn pin_strangers_group(entries: &mut Vec<SidebarEntry>) {
+    let Some(pos) = entries
+        .iter()
+        .position(|e| matches!(e, SidebarEntry::StrangersGroup { .. }))
+    else {
+        return;
+    };
+    let entry = entries.remove(pos);
+    let idx = entries
+        .iter()
+        .position(|e| matches!(e, SidebarEntry::Thread(t) if !t.pinned))
+        .unwrap_or(entries.len());
+    entries.insert(idx, entry);
 }
 
 /// Đẩy các hội thoại đang có bản nháp (nhập chữ hoặc dán ảnh/tệp dở dang) lên đầu danh sách,
@@ -680,7 +697,7 @@ impl SidebarView {
     fn smooth_scroll_threads_to_top(&mut self, cx: &mut Context<Self>) {
         self.scroll_top_gen = self.scroll_top_gen.wrapping_add(1);
         let gen = self.scroll_top_gen;
-        let start_y = f32::from(self.thread_scroll.0.borrow().base_handle.offset().y);
+        let start_y = logical(self.thread_scroll.0.borrow().base_handle.offset().y);
         if start_y >= -0.5 {
             self.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
@@ -704,7 +721,7 @@ impl SidebarView {
                             return false;
                         }
                         let cur_y =
-                            f32::from(this.thread_scroll.0.borrow().base_handle.offset().y);
+                            logical(this.thread_scroll.0.borrow().base_handle.offset().y);
                         if (cur_y - expected_y).abs() > 4.0 {
                             return false;
                         }
@@ -1925,6 +1942,10 @@ impl SidebarView {
                 only_groups,
                 active_label,
             );
+            let strangers_pinned = self.store.read(cx).shell_settings.strangers_pinned;
+            if strangers_pinned {
+                pin_strangers_group(&mut entries);
+            }
             promote_draft_entries(&mut entries, &draft_timestamps);
 
             let mut list_col = div().flex_1().min_h_0().w_full().flex().flex_col();
@@ -1983,7 +2004,9 @@ impl SidebarView {
                 };
                 list_col = list_col.child(empty_el);
             } else {
-                let item_count = entries.len();
+                let mobile_pad = self.store.read(cx).mobile_layout;
+                let real_count = entries.len();
+                let item_count = real_count + usize::from(mobile_pad);
                 let entries_rc = Rc::new(entries);
                 let labels_rc = Rc::new(label_color_map);
                 let store_for_list = self.store.clone();
@@ -1995,6 +2018,10 @@ impl SidebarView {
                     move |range, _window, cx| {
                         let mut out = Vec::with_capacity(range.len());
                         for idx in range {
+                            if idx >= real_count {
+                                out.push(div().w_full().h(px(THREAD_ROW_HEIGHT_PX)).into_any_element());
+                                continue;
+                            }
                             let Some(entry) = entries_rc.get(idx) else {
                                 continue;
                             };
@@ -2026,6 +2053,7 @@ impl SidebarView {
                                         *count,
                                         *unread,
                                         *last_ts,
+                                        strangers_pinned,
                                         pal,
                                         lang,
                                     ));
@@ -2127,7 +2155,7 @@ impl SidebarView {
             .track_scroll(&self.search_scroll)
             .flex()
             .flex_col()
-            .pb(px(14.0));
+            .pb(px(if self.store.read(cx).mobile_layout { 88.0 } else { 14.0 }));
 
         // --- Trường hợp 1: Chưa nhập từ khoá -> Lọc nhanh (Nhắc bạn / Biểu cảm) & Tìm gần đây ---
         if q.is_empty() {
@@ -3659,6 +3687,7 @@ impl SidebarView {
         }
         head = head.child(chip_bar);
 
+        let mobile_pb = if self.store.read(cx).mobile_layout { 88.0 } else { 8.0 };
         let mut list = div()
             .id("sidebar-notifs-scroll")
             .flex_1()
@@ -3669,6 +3698,7 @@ impl SidebarView {
             .flex()
             .flex_col()
             .p(px(8.0))
+            .pb(px(mobile_pb))
             .gap(px(6.0));
 
         if loading && rows.is_empty() {
@@ -4652,6 +4682,7 @@ impl SidebarView {
 
         let scroll_handle_chk = self.trash_scroll.clone();
         let st_lazy = self.store.clone();
+        let mobile_pb = if self.store.read(cx).mobile_layout { 88.0 } else { 8.0 };
         let mut list = div()
             .id("sidebar-trash-scroll")
             .flex_1()
@@ -4663,8 +4694,8 @@ impl SidebarView {
                 if cur_sub != 0 {
                     return;
                 }
-                let max_y = f32::from(scroll_handle_chk.max_offset().y);
-                let cur_y = (-f32::from(scroll_handle_chk.offset().y)).max(0.0);
+                let max_y = logical(scroll_handle_chk.max_offset().y);
+                let cur_y = (-logical(scroll_handle_chk.offset().y)).max(0.0);
                 if max_y > 0.0 && (max_y - cur_y) < 180.0 {
                     let should = {
                         let s = st_lazy.read(cx);
@@ -4678,6 +4709,7 @@ impl SidebarView {
             .flex()
             .flex_col()
             .p(px(8.0))
+            .pb(px(mobile_pb))
             .gap(px(6.0));
 
         let is_empty = if cur_sub == 0 {
@@ -5434,6 +5466,20 @@ impl SidebarView {
             .into_any_element()
     }
 
+    /// Trả về `true` nếu danh sách đang hiển thị trên mobile thực sự có nội dung cuộn dọc (`max_offset > 1px`).
+    pub fn active_mobile_list_scrollable(&self, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        let max_y = match s.rail_tab {
+            2 => logical(self.notif_scroll.max_offset().y),
+            4 => logical(self.trash_scroll.max_offset().y),
+            _ if s.search_open && !s.search.trim().is_empty() => {
+                logical(self.search_scroll.max_offset().y)
+            }
+            _ => logical(self.thread_scroll.0.borrow().base_handle.max_offset().y),
+        };
+        max_y > 1.0
+    }
+
     /// Trả về `true` nếu sidebar đang mở popover cục bộ (xác nhận dọn thùng rác / xoá hẳn).
     pub fn has_open_popover(&self) -> bool {
         self.clear_trash_confirm || self.pending_perm_del_key.is_some()
@@ -5515,8 +5561,9 @@ impl Render for SidebarView {
             _ => self.render_threads_pane(pal, lang, window, cx),
         };
 
-        let live_vw = f64::from(window.viewport_size().width);
+        let live_vw = logical(window.viewport_size().width) as f64;
         let effective_vw = if live_vw > 100.0 { live_vw } else { viewport.0 };
+        let is_mobile = effective_vw > 100.0 && effective_vw < crate::ui::MOBILE_BP;
         let sidebar_w = compute_sidebar_width(compact_layout, effective_vw);
 
         let mut root = div()
@@ -5525,11 +5572,12 @@ impl Render for SidebarView {
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
-            .border_r_1()
-            .border_color(if compact_layout {
-                pal.border_strong
-            } else {
-                pal.line_soft
+            .when(!is_mobile, |d| {
+                d.border_r_1().border_color(if compact_layout {
+                    pal.border_strong
+                } else {
+                    pal.line_soft
+                })
             })
             .flex()
             .flex_col()
@@ -5986,8 +6034,8 @@ fn render_thread_row(
                 })
                 .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                     cx.stop_propagation();
-                    let x = f64::from(ev.position.x);
-                    let y = f64::from(ev.position.y);
+                    let x = logical(ev.position.x) as f64;
+                    let y = logical(ev.position.y) as f64;
                     st_right.update(cx, |s, cx| {
                         s.thread_mute_sub = false;
                         s.thread_menu = Some((tid_right.clone(), x, y));
@@ -6116,11 +6164,13 @@ fn render_strangers_group_row(
     count: usize,
     unread: i64,
     last_ts: i64,
+    pinned: bool,
     pal: Palette,
     lang: Lang,
 ) -> AnyElement {
     let time = fmt_rel_time(last_ts, lang);
     let st = store.clone();
+    let pin_store = store.clone();
 
     let mut sub_row = div().w_full().flex().items_center().gap(px(6.0)).child(
         div()
@@ -6223,6 +6273,35 @@ fn render_strangers_group_row(
                                 })),
                         )
                         .child(sub_row),
+                )
+                .child(
+                    div()
+                        .id("toggle-strangers-pin")
+                        .cursor_pointer()
+                        .px(px(5.0))
+                        .py(px(6.0))
+                        .rounded_md()
+                        .hover(move |style| style.bg(pal.surface2))
+                        .text_xs()
+                        .text_color(if pinned { pal.accent_fg } else { pal.muted })
+                        .child(if pinned {
+                            t(lang, "Bỏ ghim", "Unpin")
+                        } else {
+                            t(lang, "Ghim", "Pin")
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            // Đọc trạng thái hiện tại trực tiếp trong handler (#101 review):
+                            // bool capture từ lúc render có thể đã cũ sau các lần bấm liên tiếp.
+                            let pinned_now = pin_store.read(cx).shell_settings.strangers_pinned;
+                            let settings = crate::system::SystemManager::update_shell_settings(
+                                serde_json::json!({ (crate::system::window_state::PIN_STRANGERS): !pinned_now }),
+                            );
+                            pin_store.update(cx, |state, cx| {
+                                state.shell_settings = settings;
+                                cx.notify();
+                            });
+                        }),
                 ),
         )
         .into_any_element()
@@ -6459,7 +6538,9 @@ fn render_icon_empty_state(
 
 /// Tính bề rộng cột Sidebar nhất quán giữa `SidebarView` và overlay bộ lọc trên `RootShell`.
 pub(crate) fn compute_sidebar_width(compact_layout: bool, effective_vw: f64) -> f32 {
-    if compact_layout {
+    if effective_vw > 100.0 && effective_vw < crate::ui::MOBILE_BP {
+        effective_vw as f32
+    } else if compact_layout {
         (effective_vw as f32 - 64.0 - 44.0).clamp(SIDEBAR_COMPACT_WIDTH_PX, 324.0)
     } else if effective_vw < 1060.0 {
         286.0
@@ -6958,6 +7039,15 @@ mod tests {
             }
         );
         assert_eq!(entries[3], SidebarEntry::Thread(friend_old.clone()));
+
+        // Ghim (#97): hàng Người lạ nằm ngay dưới hội thoại ghim thường,
+        // không phải lên đầu danh sách như bản PR #101 gốc.
+        let mut pinned_entries = entries.clone();
+        pin_strangers_group(&mut pinned_entries);
+        assert_eq!(pinned_entries[0], SidebarEntry::Thread(pinned_old.clone()));
+        assert_eq!(pinned_entries[1], entries[2]);
+        assert_eq!(pinned_entries[2], SidebarEntry::Thread(friend_new.clone()));
+        assert_eq!(pinned_entries[3], SidebarEntry::Thread(friend_old.clone()));
 
         let unsorted_pool = vec![
             pinned_old.clone(),
