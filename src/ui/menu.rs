@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::api;
 use crate::app::{
-    AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
+    AppEvent, AppStore, MsgPreviewModalState, ReminderDetailState, SideCtxTarget, SideMediaKind,
     chat_actions, social_actions, spawn_bg,
 };
 use crate::i18n::t;
@@ -1753,7 +1753,10 @@ pub fn render_side_context_menu(
                     cnt += 1;
                 }
                 if *kind == SideMediaKind::Photo {
-                    cnt += 1;
+                    cnt += 1; // Xoay 90°
+                    if store.read(cx).shell_settings.ocr_enabled {
+                        cnt += 1; // Quét chữ từ ảnh (OCR)
+                    }
                 }
             }
             if !url.is_empty() {
@@ -2102,6 +2105,28 @@ pub fn render_side_context_menu(
                             close_side_menu(&st_rot, cx);
                             st_rot.update(cx, |s, cx| {
                                 s.lightbox_rotate_request = true;
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+
+                // 1d. Quét chữ từ ảnh (OCR) — chỉ ảnh trong Lightbox khi OCR đang bật.
+                if kind == SideMediaKind::Photo && store.read(cx).shell_settings.ocr_enabled {
+                    let st_ocr = store.clone();
+                    panel = panel.child(ctx_row(
+                        "sctx-media-ocr",
+                        IconKind::ScanText,
+                        t(lang, "Quét chữ từ ảnh (OCR)", "Extract text (OCR)"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_side_menu(&st_ocr, cx);
+                            st_ocr.update(cx, |_, cx| {
+                                cx.emit(AppEvent::LightboxRunOcr);
                                 cx.notify();
                             });
                         },

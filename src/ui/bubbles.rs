@@ -2640,6 +2640,7 @@ pub fn render_message_row(
 
             let st_row_hov = store.clone();
             let st_row_mm = store.clone();
+            let st_row_md = store.clone();
             let mut outer = div()
                 .id(ElementId::Name(SharedString::from(format!("row-wrap-{idx}"))))
                 .w_full()
@@ -2652,7 +2653,27 @@ pub fn render_message_row(
                 .on_hover(move |hovered, _, cx| {
                     set_msg_hover(&st_row_hov, msg_idx, *hovered, cx);
                 })
+                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                    let ctrl_or_cmd = ev.modifiers.control || ev.modifiers.platform;
+                    let shift = ev.modifiers.shift;
+                    if ctrl_or_cmd {
+                        cx.stop_propagation();
+                        chat_actions::ctrl_toggle_select_msg(st_row_md.clone(), msg_idx, cx);
+                    } else if shift {
+                        cx.stop_propagation();
+                        chat_actions::shift_select_msg_range(st_row_md.clone(), msg_idx, cx);
+                    } else if select_mode {
+                        cx.stop_propagation();
+                        chat_actions::begin_drag_select_msg(st_row_md.clone(), msg_idx, cx);
+                    }
+                })
                 .on_mouse_move(move |ev, _, cx| {
+                    // Kéo chọn (#199): quét qua hàng tin khác khi đang nhấn giữ.
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && st_row_mm.read(cx).select_drag_active
+                    {
+                        chat_actions::extend_drag_select_msg(st_row_mm.clone(), msg_idx, cx);
+                    }
                     if !rail_compact {
                         let top_y = CHAT_COMPOSER_TOP_Y.with(|c| c.get());
                         if logical(ev.position.y) >= top_y - 2.0 {
@@ -2665,7 +2686,6 @@ pub fn render_message_row(
                 });
 
             if select_mode {
-                let st_sel = store.clone();
                 let chk_bg = if is_selected {
                     pal.accent
                 } else {
@@ -2684,9 +2704,10 @@ pub fn render_message_row(
                     })
                     .rounded(px(10.0))
                     .cursor_pointer()
+                    // Chọn/bỏ chọn đã xử lý ở `on_mouse_down` phía trên (kéo chọn
+                    // cũng vậy) — KHÔNG toggle lần 2 ở `on_click` (#199).
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        chat_actions::toggle_select_msg(st_sel.clone(), msg_idx, cx);
                     })
                     .child(
                         div()
